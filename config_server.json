@@ -1,0 +1,9 @@
+{
+  "mode": "server",
+  "port": 9999,
+  "secret": "",
+  "peer_side": "right",
+  "sensitivity": 1.0,
+  "peer_width": 0,
+  "peer_height": 0
+}
