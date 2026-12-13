@@ -214,7 +214,19 @@ BTN_TO_FLAGS = {
     "rdown": MOUSEEVENTF_RIGHTDOWN, "rup": MOUSEEVENTF_RIGHTUP,
     "mdown": MOUSEEVENTF_MIDDLEDOWN, "mup": MOUSEEVENTF_MIDDLEUP,
     "xdown": MOUSEEVENTF_XDOWN, "xup": MOUSEEVENTF_XUP,
+    # 侧键（前进/后退、多键鼠标的第 4/5 键）：注入时必须带 XBUTTONn，否则系统不认
+    "x1down": MOUSEEVENTF_XDOWN, "x1up": MOUSEEVENTF_XUP,
+    "x2down": MOUSEEVENTF_XDOWN, "x2up": MOUSEEVENTF_XUP,
 }
+
+
+def btn_mouse_data(code: str, fallback: int = 0) -> int:
+    """x1*/x2* 需要 XBUTTON1/XBUTTON2 才会被 SendInput 当成第 4/5 键。"""
+    if code.startswith("x1"):
+        return XBUTTON1
+    if code.startswith("x2"):
+        return XBUTTON2
+    return int(fallback or 0)
 
 
 class MotionPacer(threading.Thread):
@@ -962,7 +974,7 @@ class Client:
             if flags:
                 if self.pacer is not None:
                     self.pacer.flush()   # 先把指针落到最新位置，再点
-                WinInput.button(flags, int(m.get("data", 0)))
+                WinInput.button(flags, btn_mouse_data(code, int(m.get("data", 0))))
         elif t == "wheel":
             if self.pacer is not None:
                 self.pacer.flush()
@@ -981,9 +993,37 @@ class Client:
                 self._rel_t0 = now
                 self.conn.send({"t": "pong", "ts": m.get("ts"), "hz": hz})
         elif t == "focus":
-            pass  # 预留：可在此时隐藏本机光标/显示提示
+            # 每次接管前先清掉上次可能残留的按住状态（Ctrl/Shift/鼠标键）
+            self._release_stuck()
         elif t == "unfocus":
-            pass
+            self._release_stuck()
+
+    # 可能被「按住后跨屏」卡住的修饰键（用左右分开的虚拟键，避免通用 VK 状态异常）
+    _STICKY_VKS = (0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C)
+
+    def _release_stuck(self):
+        """松开副机上可能还按着的键/鼠标键。
+
+        没有这一步，主机按住 Ctrl（或右键拖拽、侧键）时鼠标滑回本机，
+        副机就会一直保持按下状态，表现为「Ctrl 粘住」「一直拖选」。
+        """
+        if self.pacer is not None:
+            self.pacer.flush()
+        for vk in self._STICKY_VKS:
+            try:
+                WinInput.key(vk, 0, False, True)
+            except Exception:
+                pass
+        for data in (XBUTTON1, XBUTTON2):
+            try:
+                WinInput.button(MOUSEEVENTF_XUP, data)
+            except Exception:
+                pass
+        for flags in (MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_MIDDLEUP):
+            try:
+                WinInput.button(flags, 0)
+            except Exception:
+                pass
 
     def _on_close(self):
         log("[net] 与服务端断开，重连中…")
@@ -1102,6 +1142,14 @@ def selftest():
     _p.decode_stream(b, lambda x: (got.append(x), False)[1])
     assert got and got[0] == obj, "协议回环失败"
     log("协议回环: OK")
+
+    # 侧键（前进/后退 = 第 4/5 键）映射：主机发 x1down/x2down，
+    # 副机必须按 XBUTTON1/XBUTTON2 注入，否则浏览器里点了没反应
+    assert BTN_TO_FLAGS["x1down"] == MOUSEEVENTF_XDOWN and BTN_TO_FLAGS["x1up"] == MOUSEEVENTF_XUP
+    assert BTN_TO_FLAGS["x2down"] == MOUSEEVENTF_XDOWN and BTN_TO_FLAGS["x2up"] == MOUSEEVENTF_XUP
+    assert btn_mouse_data("x1down") == XBUTTON1 and btn_mouse_data("x2up") == XBUTTON2
+    assert btn_mouse_data("ldown") == 0 and btn_mouse_data("x1down", 9) == XBUTTON1
+    log("侧键映射(前进/后退): OK")
 
     # 剪贴板写入读回（恢复原内容）
     old = WinInput.clipboard_get()

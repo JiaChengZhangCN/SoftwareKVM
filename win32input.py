@@ -524,6 +524,11 @@ class WinInput:
 
     @staticmethod
     def key(vk: int, scan: int, extended: bool, up: bool, use_scan: bool = True) -> None:
+        # 媒体键（音量/播放/浏览器/启动键）以及鼠标驱动（雷蛇、罗技）
+        # 宏注入的按键经常没有扫描码：KEYEVENTF_SCANCODE + wScan=0 会被系统丢弃。
+        # 这种情况退回虚拟键注入，否则「肯辛顿/侧键宏」在副机完全没反应。
+        if use_scan and (scan & 0xFFFF) == 0 and vk:
+            use_scan = False
         inp = INPUT()
         inp.type = INPUT_KEYBOARD
         inp.ki.wVk = 0 if use_scan else vk
