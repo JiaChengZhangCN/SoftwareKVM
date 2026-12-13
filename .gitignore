@@ -32,3 +32,6 @@ setup_d_share.ps1
 .vscode/
 Thumbs.db
 desktop.ini
+
+# ---------- 临时试验脚本 ----------
+_lab/

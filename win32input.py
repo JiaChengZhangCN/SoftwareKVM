@@ -70,6 +70,22 @@ RID_INPUT = 0x10000003
 RIM_TYPEMOUSE = 0
 RIDEV_INPUTSINK = 0x00000100
 
+# ---- 隐藏/恢复本机光标相关 ----
+SM_CXCURSOR, SM_CYCURSOR = 13, 14
+SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+CURSOR_SHOWING = 0x0001
+WM_SETCURSOR = 0x0020
+WM_MOUSEACTIVATE = 0x0021
+MA_NOACTIVATE = 3
+SW_HIDE, SW_SHOWNOACTIVATE = 0, 4
+HWND_BOTTOM = 1
+SWP_NOSIZE, SWP_NOMOVE, SWP_NOACTIVATE, SWP_SHOWWINDOW = 0x0001, 0x0002, 0x0010, 0x0040
+WS_POPUP = 0x80000000
+WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000080, 0x00000020, 0x08000000
+WM_APP_CURSOR = 0x8002
+SMTO_ABORTIFHUNG = 0x0002
+
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 VK_END = 0x23
 
@@ -146,6 +162,11 @@ class WNDCLASSW(ctypes.Structure):
                 ("lpszMenuName", wintypes.LPCWSTR), ("lpszClassName", wintypes.LPCWSTR)]
 
 
+class CURSORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.DWORD), ("flags", wintypes.DWORD),
+                ("hCursor", ctypes.c_void_p), ("ptScreenPos", POINT)]
+
+
 class MSG(ctypes.Structure):
     _fields_ = [("hwnd", wintypes.HWND), ("message", wintypes.UINT),
                 ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
@@ -172,6 +193,8 @@ user32.GetRawInputData.argtypes = [wintypes.HANDLE, wintypes.UINT, ctypes.c_void
 user32.GetRawInputData.restype = wintypes.UINT
 user32.RegisterClassW.argtypes = [ctypes.POINTER(WNDCLASSW)]
 user32.RegisterClassW.restype = wintypes.ATOM
+user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
+user32.UnregisterClassW.restype = wintypes.BOOL
 user32.CreateWindowExW.argtypes = [wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR,
                                    wintypes.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                    ctypes.c_int, wintypes.HWND, wintypes.HMENU,
@@ -204,6 +227,34 @@ user32.SetClipboardData.restype = wintypes.HANDLE
 user32.GetClipboardSequenceNumber.argtypes = []
 user32.GetClipboardSequenceNumber.restype = wintypes.DWORD
 
+# 光标可见性 / 抓取 / 窗口位置
+user32.ShowCursor.argtypes = [ctypes.c_int]
+user32.ShowCursor.restype = ctypes.c_int
+user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+user32.GetCursorInfo.restype = wintypes.BOOL
+user32.CreateCursor.argtypes = [wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
+user32.CreateCursor.restype = ctypes.c_void_p
+user32.DestroyCursor.argtypes = [ctypes.c_void_p]
+user32.DestroyCursor.restype = wintypes.BOOL
+user32.SetCursor.argtypes = [ctypes.c_void_p]
+user32.SetCursor.restype = ctypes.c_void_p
+user32.SetCapture.argtypes = [wintypes.HWND]
+user32.SetCapture.restype = wintypes.HWND
+user32.ReleaseCapture.argtypes = []
+user32.ReleaseCapture.restype = wintypes.BOOL
+user32.GetCapture.argtypes = []
+user32.GetCapture.restype = wintypes.HWND
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM,
+                                       wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
+                                       ctypes.POINTER(ctypes.c_size_t)]
+user32.SendMessageTimeoutW.restype = LRESULT
+
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
 kernel32.GlobalLock.argtypes = [wintypes.HGLOBAL]
@@ -212,6 +263,29 @@ kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalUnlock.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+
+def set_show_cursor(visible: bool, attempts: int = 16) -> int:
+    """把本线程的光标显示计数器推到目标状态，返回最终计数。
+
+    Windows 用内部计数器管理光标可见性（>=0 显示，<0 隐藏），
+    初始值不确定，所以循环调用直到状态符合预期。
+    """
+    count = 0
+    for _ in range(attempts):
+        count = int(user32.ShowCursor(1 if visible else 0))
+        if (count >= 0) == visible:
+            return count
+    return count
+
+
+def cursor_showing() -> bool | None:
+    """系统全局光标是否可见；查询失败返回 None。"""
+    ci = CURSORINFO()
+    ci.cbSize = ctypes.sizeof(CURSORINFO)
+    if not user32.GetCursorInfo(ctypes.byref(ci)):
+        return None
+    return bool(ci.flags & CURSOR_SHOWING)
 
 
 class WinInput:
@@ -355,9 +429,13 @@ class HookEngine(threading.Thread):
         self.hwnd = None
         self.hmouse = None
         self.hkeyboard = None
+        self.hider = None          # 盖满虚拟屏幕的「藏光标」窗口
+        self.blank = None          # 全透明光标句柄
+        self.cursor_hidden = False
         self._ready = threading.Event()
         self._stop_flag = False
         self._cls_atom = None
+        self._hider_atom = None
         # 保持回调引用，防止被 GC
         self._wndproc = WNDPROC(self._wnd_proc)
         self._mouse_proc = HOOKPROC(self._mouse_proc)
@@ -378,6 +456,8 @@ class HookEngine(threading.Thread):
             self.log("[hook] 隐藏窗口创建失败")
             self._ready.set()
             return
+
+        self._create_hider(hinst)
 
         rid = RAWINPUTDEVICE()
         rid.usUsagePage, rid.usUsage = 1, 2
@@ -403,13 +483,97 @@ class HookEngine(threading.Thread):
 
         self._cleanup()
 
+    # ---------- 藏光标：透明光标 + 满屏透明窗口 + 鼠标抓取 ----------
+    def _create_hider(self, hinst) -> None:
+        cw = user32.GetSystemMetrics(SM_CXCURSOR) or 32
+        ch = user32.GetSystemMetrics(SM_CYCURSOR) or 32
+        stride = (cw + 31) >> 2
+        size = stride * ch
+        and_mask = (ctypes.c_ubyte * size)(*([0xFF] * size))   # AND 全 1：保留屏幕
+        xor_mask = (ctypes.c_ubyte * size)(*([0x00] * size))   # XOR 全 0：不反色
+        self.blank = user32.CreateCursor(hinst, 0, 0, cw, ch,
+                                         ctypes.cast(and_mask, ctypes.c_void_p),
+                                         ctypes.cast(xor_mask, ctypes.c_void_p))
+        if not self.blank:
+            self.log("[cursor] 透明光标创建失败，将只用 ShowCursor 尝试隐藏")
+            return
+
+        hcls = WNDCLASSW()
+        hcls.lpfnWndProc = self._wndproc
+        hcls.hInstance = hinst
+        hcls.hCursor = self.blank
+        hcls.lpszClassName = "WBMiniKVMHider"
+        self._hider_atom = user32.RegisterClassW(ctypes.byref(hcls))
+
+        vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CXSCREEN)
+        vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or user32.GetSystemMetrics(SM_CYSCREEN)
+        self.hider = user32.CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            "WBMiniKVMHider", "kvm-hider", WS_POPUP,
+            vx, vy, vw, vh, None, None, hinst, None)
+        if not self.hider:
+            self.log(f"[cursor] 藏光标窗口创建失败（{ctypes.get_last_error()}）")
+        else:
+            self.log(f"[cursor] 藏光标窗口就绪 {vw}x{vh}@{vx},{vy}")
+
+    def _apply_cursor(self, hide: bool) -> None:
+        if hide == self.cursor_hidden:
+            return
+        try:
+            if hide:
+                if self.hider:
+                    user32.SetWindowPos(self.hider, wintypes.HWND(HWND_BOTTOM), 0, 0, 0, 0,
+                                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+                    user32.SetCapture(self.hider)
+                    if self.blank:
+                        user32.SetCursor(self.blank)
+                count = set_show_cursor(False)
+                self.cursor_hidden = True
+                self.log(f"[cursor] 本机光标已隐藏 counter={count} "
+                         f"capture={'本窗口' if self.hider and user32.GetCapture() == self.hider else '未获取'}")
+            else:
+                count = set_show_cursor(True)
+                if self.hider:
+                    if user32.GetCapture() == self.hider:
+                        user32.ReleaseCapture()
+                    user32.ShowWindow(self.hider, SW_HIDE)
+                self.cursor_hidden = False
+                self.log(f"[cursor] 本机光标已恢复 counter={count}")
+        except Exception as e:
+            self.log(f"[cursor] 光标切换异常: {e}")
+
+    def set_cursor_hidden(self, hidden: bool, wait: bool = True) -> None:
+        """线程安全：切到钩子线程去执行隐藏/恢复。"""
+        if not self.hwnd:
+            return
+        flag = 1 if hidden else 0
+        try:
+            if wait:
+                user32.SendMessageTimeoutW(self.hwnd, WM_APP_CURSOR,
+                                           wintypes.WPARAM(flag), 0,
+                                           SMTO_ABORTIFHUNG, 300, None)
+            else:
+                user32.PostMessageW(self.hwnd, WM_APP_CURSOR, wintypes.WPARAM(flag), 0)
+        except Exception as e:
+            self.log(f"[cursor] 发送光标指令失败: {e}")
+
     def _cleanup(self) -> None:
+        self._apply_cursor(False)
         if self.hmouse:
             user32.UnhookWindowsHookEx(self.hmouse); self.hmouse = None
         if self.hkeyboard:
             user32.UnhookWindowsHookEx(self.hkeyboard); self.hkeyboard = None
+        if self.hider:
+            user32.DestroyWindow(self.hider); self.hider = None
+        if self.blank:
+            user32.DestroyCursor(self.blank); self.blank = None
         if self.hwnd:
             user32.DestroyWindow(self.hwnd); self.hwnd = None
+        if self._hider_atom:
+            user32.UnregisterClassW("WBMiniKVMHider", kernel32.GetModuleHandleW(None))
+            self._hider_atom = None
 
     def wait_ready(self, timeout: float = 3.0) -> bool:
         self._ready.wait(timeout)
@@ -441,6 +605,21 @@ class HookEngine(threading.Thread):
         return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
     def _wnd_proc(self, hwnd, msg, wParam, lParam):
+        if self.hider and hwnd == self.hider:
+            # 藏光标窗口：光标样式固定为全透明，且永不激活
+            if msg == WM_SETCURSOR:
+                if self.blank:
+                    user32.SetCursor(self.blank)
+                return 1
+            if msg == WM_MOUSEACTIVATE:
+                return MA_NOACTIVATE
+            if msg == WM_DESTROY:
+                return 0
+            return user32.DefWindowProcW(hwnd, msg, wParam, lParam)
+
+        if msg == WM_APP_CURSOR:
+            self._apply_cursor(bool(wParam))
+            return 0
         if msg == WM_INPUT:
             size = wintypes.UINT(0)
             user32.GetRawInputData(wintypes.HANDLE(lParam), RID_INPUT, None,

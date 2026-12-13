@@ -8,6 +8,7 @@ kvm.py —— 软件对拷 / 软件 KVM
     python kvm.py server [config.json]
     python kvm.py client [config.json]
     python kvm.py selftest
+    python kvm.py cursortest   # 验证本机光标隐藏（6 秒）
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ from win32input import (
     INPUT, LLKHF_EXTENDED, LLKHF_UP, MAGIC, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
     WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, HookEngine, WinInput,
+    WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, HookEngine, WinInput, cursor_showing,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
     XBUTTON1, XBUTTON2,
@@ -182,6 +183,8 @@ class Server:
         self.vx, self.vy = WinInput.cursor_pos()
         self.last_phys = (self.vx, self.vy)
         self.conn: Connection | None = None
+        self.hooks = None
+        self.hide_cursor = cfg.get("hide_local_cursor", True) is not False
         self.suppress_raw_until = 0.0
         self._frac_x = 0.0
         self._frac_y = 0.0
@@ -262,6 +265,15 @@ class Server:
             self.stop.wait(2.0)
 
     # ---------- 跨屏切换 ----------
+    def _cursor_hidden(self, hidden: bool) -> None:
+        """控制权在对端时把本机光标藏起来，避免它悬在旧屏幕上。"""
+        if not self.hide_cursor or self.hooks is None:
+            return
+        try:
+            self.hooks.set_cursor_hidden(hidden)
+        except Exception as e:
+            log(f"[cursor] 切换本机光标失败: {e}")
+
     def _yscale(self) -> float:
         return max(0.01, (self.ph - 1) / max(1, self.h - 1)) if self.ph else 1.0
 
@@ -275,9 +287,11 @@ class Server:
         px = 0 if self.side == "right" else max(0, self.pw - 1)
         self._send({"t": "abs", "x": px, "y": self._peer_y()})
         self._send({"t": "focus"})
+        self._cursor_hidden(True)
         log(f">>> 鼠标进入对端屏幕 ({self.side})")
 
     def switch_to_local(self):
+        self._cursor_hidden(False)
         self.active = "local"
         x = self.w - 1 if self.side == "right" else 0
         y = clamp(self.vy, 0, self.h - 1)
@@ -289,6 +303,7 @@ class Server:
         log("<<< 鼠标返回本机屏幕")
 
     def force_local(self, reason: str = ""):
+        self._cursor_hidden(False)
         if self.active != "local":
             self.active = "local"
             x = self.w // 2
@@ -387,6 +402,7 @@ class Server:
     # ---------- 启动 ----------
     def run(self):
         hooks = HookEngine(self.on_mouse, self.on_key, self.on_raw, log)
+        self.hooks = hooks
         hooks.start()
         if not hooks.wait_ready():
             log("[hook] 钩子安装失败，无法启动服务端")
@@ -481,6 +497,24 @@ class Client:
 
 
 # ==================== 自测 ====================
+def cursor_test(seconds: float = 6.0) -> bool:
+    """独立验证「本机光标隐藏」是否生效：运行后 6 秒内指针应消失再出现。"""
+    log("=== 光标隐藏自测：接下来 6 秒内本机鼠标指针应该消失 ===")
+    eng = HookEngine(lambda *a: False, lambda *a: False, lambda *a: None, log)
+    eng.start()
+    if not eng.wait_ready(3):
+        log("[cursor] 钩子线程未就绪，自测中止")
+        return False
+    eng.set_cursor_hidden(True)
+    log(f"[cursor] 隐藏请求已发出，visible={cursor_showing()}（应为 False）")
+    time.sleep(seconds)
+    eng.set_cursor_hidden(False)
+    log(f"[cursor] 已恢复，visible={cursor_showing()}（应为 True）")
+    eng.stop()
+    eng.join(2)
+    return True
+
+
 def selftest():
     import ctypes as _ct
     from win32input import RAWINPUT, RAWINPUTDEVICE, MSLLHOOKSTRUCT, KBDLLHOOKSTRUCT
@@ -539,6 +573,7 @@ TEMPLATES = {
         "role": "server", "port": 9999, "secret": "",
         "peer_side": "right", "sensitivity": 1.0,
         "peer_width": 0, "peer_height": 0,
+        "hide_local_cursor": True,
     },
     "client": {
         "role": "client", "server_ip": "192.168.1.100",
@@ -630,6 +665,10 @@ def main():
     if cmd == "selftest":
         _attach_console()
         sys.exit(0 if selftest() else 1)
+
+    if cmd == "cursortest":
+        _attach_console()
+        sys.exit(0 if cursor_test() else 1)
 
     if cmd not in ("", "tray", "server", "client"):
         _attach_console()
