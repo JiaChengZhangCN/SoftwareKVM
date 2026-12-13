@@ -103,13 +103,13 @@ def decode_stream(sock: socket.socket, on_msg, coalesce_rel: bool = False):
         obj = fr.read()
         if obj is None:
             return
-        if coalesce_rel and obj.get("t") == "rel":
+        if coalesce_rel and obj.get("t") == "rel" and "ts" not in obj:
             deferred = []
             while True:
                 nxt = fr.poll()
                 if nxt is None:
                     break
-                if nxt.get("t") == "rel":
+                if nxt.get("t") == "rel" and "ts" not in nxt:
                     obj["dx"] = int(obj.get("dx", 0)) + int(nxt.get("dx", 0))
                     obj["dy"] = int(obj.get("dy", 0)) + int(nxt.get("dy", 0))
                 else:
@@ -155,7 +155,10 @@ class _Outbox:
             batch = [self._items.popleft()]
             while self._items:
                 nxt = self._items.popleft()
-                if nxt.get("t") == "rel" and batch[-1].get("t") == "rel":
+                # 带时间戳的帧不能合并：副机要靠「帧与帧的时间差」还原匀速播放，
+                # 合并成一条就丢了节奏信息。
+                if (nxt.get("t") == "rel" and batch[-1].get("t") == "rel"
+                        and "ts" not in nxt and "ts" not in batch[-1]):
                     batch[-1]["dx"] = int(batch[-1].get("dx", 0)) + int(nxt.get("dx", 0))
                     batch[-1]["dy"] = int(batch[-1].get("dy", 0)) + int(nxt.get("dy", 0))
                 else:

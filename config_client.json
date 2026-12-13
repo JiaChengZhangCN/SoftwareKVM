@@ -2,5 +2,6 @@
   "role": "client",
   "port": 9999,
   "secret": "",
-  "server_ip": "192.168.1.100"
+  "server_ip": "192.168.1.100",
+  "motion_pacing": "auto"
 }

@@ -32,6 +32,7 @@ from win32input import (
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
     XBUTTON1, XBUTTON2,
+    PreciseTimer, begin_precise_timing, boost_thread_priority, end_precise_timing,
 )
 
 if getattr(sys, "frozen", False):
@@ -115,6 +116,11 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+# 协议版本：2 起主机发「绝对坐标 + 时间戳」的 mov 帧，副机按时间插值播放。
+# 没有 proto 字段的老客户端只认 rel（相对位移），主机自动降级。
+PROTO = 2
+
+
 CURSOR_FLAG = os.path.join(HERE, "cursor_hidden.flag")
 
 
@@ -176,16 +182,21 @@ class RateStat:
                 self.gaps.clear()
             if not count:
                 continue
-            # 只统计「连续移动」时的间隔：>200ms 视为停顿，不计入分布
+            # 先取中位数当「鼠标上报周期」，只保留 <=3.5 倍中位的间隔算「连续移动」，
+            # 否则用户自己停手产生的 30~90ms 空档会被误读成卡顿。
             active = [g for g in gaps if g < 0.2]
-            stutters = sum(1 for g in gaps if 0.02 <= g < 0.2)
-            med = active[len(active) // 2] if active else 0.0
-            p95 = active[int(len(active) * 0.95)] if active else 0.0
+            if not active:
+                continue
+            med = active[len(active) // 2]
+            cont = [g for g in active if g <= med * 3.5]
+            p95 = cont[int(len(cont) * 0.95)] if cont else 0.0
+            jit = sum(1 for g in cont if g > med * 2.0)   # 抖动：间距超过两倍周期
+            pauses = len(active) - len(cont)
             hz = (1.0 / med) if med > 0 else 0.0
             log(f"[stat] {self.name}: {count} 帧/{self.every:g}s"
                 f"（{count / self.every:.0f} 帧/s），中位间隔 {med * 1000:.1f}ms"
-                f"（≈{hz:.0f}Hz），p95 {p95 * 1000:.1f}ms，"
-                f"20~200ms 卡顿 {stutters} 次，最大间隔 {gap * 1000:.0f}ms")
+                f"（≈{hz:.0f}Hz），连续段 p95 {p95 * 1000:.1f}ms，"
+                f"抖动 {jit} 次，停顿 {pauses} 次")
 
 
 # ---------------- 按钮映射 ----------------
@@ -203,57 +214,234 @@ BTN_TO_FLAGS = {
 }
 
 
-class MotionSmoother(threading.Thread):
-    """把稀疏的位移帧摊成更密的几次注入（可选，config: smooth_motion）。
+class MotionPacer(threading.Thread):
+    """按「主机采样时间」重新播放位移，让副机指针匀速移动。
 
-    多数办公鼠标上报率 125Hz（8ms 一次），对端指针也只能 8ms 动一次。
-    打开后每 4ms 走掉剩余位移的一半（单步上限 40px），观感更顺，
-    代价是最多约 4ms 额外延迟 —— 追求绝对跟手就关掉。
+    为什么需要它：主机每 8ms（125Hz 鼠标）产生一帧位移，但这一帧经历网络、
+    GIL、调度后到达副机的时刻是抖的——实测帧间距 p95 到 20~90ms。
+    逐帧原样注入，指针就是「走一下停一下」，眼睛读成抖动。
+
+    做法：主机给每帧打时间戳，这里按时间戳差值排队，每 2ms 播一次线性插值，
+    到达时刻的抖动被吸收进队列，走出的是主机鼠标真实的时间轨迹。
+    代价是排队引入约一帧（8ms）延迟，可关；追求极限跟手就关掉。
     """
 
-    TICK = 0.004
-    MAX_STEP = 40
+    TICK = 0.002
 
-    def __init__(self):
-        super().__init__(daemon=True, name="smooth")
-        self.px = 0.0
-        self.py = 0.0
-        self.lock = threading.Lock()
-        self.ev = threading.Event()
+    def __init__(self, log_fn=log, delay_ms: float | None = None):
+        super().__init__(daemon=True, name="pacer")
+        self.log = log_fn
+        self.fixed_delay = None if delay_ms is None else max(0.0, float(delay_ms) / 1000.0)
+        self.base = 0.008                      # 单帧周期估计（随鼠标上报率自适应）
+        self.delay = self.fixed_delay if self.fixed_delay is not None else 0.008
+        self.late_ema = 0.0
+        self.q = deque()                       # [(播放时刻, x, y)]
+        self.cur_t = 0.0
+        self.cur_x = 0.0
+        self.cur_y = 0.0
+        self.cur_valid = False
+        self.emitted = None
+        self.last_ts = None
+        self.anchor_ts = None                  # 排期锚点：源时间戳 → 本机播放时刻
+        self.anchor_wall = 0.0
+        self.play_t = 0.0                      # 播放时钟（可略快/略慢于墙钟）
+        self.rate = 1.0
+        self.n_in = 0
+        self.n_inject = 0
+        self.n_late = 0
+        self.n_tick = 0
+        self.n_starve = 0
+        self.last_arrival = 0.0
+        self.max_depth = 0
+        self.lock = threading.RLock()
+        self.wake = threading.Event()
         self.stop = threading.Event()
 
-    def add(self, dx: int, dy: int) -> None:
+    # ---------- 输入 ----------
+    def push(self, x: float, y: float, ts: float | None = None) -> None:
         with self.lock:
-            self.px += dx
-            self.py += dy
-        self.ev.set()
+            now = time.perf_counter()
+            if ts is not None and self.last_ts is not None:
+                d = ts - self.last_ts
+                if 0.0004 < d < 0.06:      # 停顿/断线后的跳变不参与估计
+                    self.base += (d - self.base) * 0.15
+            if ts is not None:
+                self.last_ts = ts
+            if not self.cur_valid:
+                cx, cy = WinInput.cursor_pos()
+                self.cur_x, self.cur_y = float(cx), float(cy)
+                self.emitted = (cx, cy)
+                self.cur_valid = True
 
-    @classmethod
-    def _step(cls, rem: float) -> int:
-        if abs(rem) < 1:
-            return 0
-        step = rem * 0.5
-        step = max(-cls.MAX_STEP, min(cls.MAX_STEP, step))
-        if abs(step) < 1:
-            step = 1 if rem > 0 else -1
-        return int(round(step))
+            if ts is not None:
+                if self.anchor_ts is None:
+                    # 起播（或上一段运动已播完）：从现在算起，等一个 delay 再走
+                    self.anchor_ts = ts
+                    self.anchor_wall = now + self.delay
+                    t_play = self.anchor_wall
+                    self.cur_t = now
+                    self.play_t = now
+                else:
+                    # 按「源时间戳」排期：排期只跟主机采样时刻有关，
+                    # 不会因为某帧迟到就把后面所有帧一起往后推（那会累积延迟）。
+                    t_play = self.anchor_wall + (ts - self.anchor_ts)
+                if t_play < now:
+                    # 迟到：立刻播，并把锚点拉平回「现在 + 一丁点」
+                    self.late_ema += ((now - t_play) - self.late_ema) * 0.2
+                    self.n_late += 1
+                    self.anchor_wall += (now + 0.0015) - t_play
+                    t_play = now + 0.0015
+            else:
+                t_play = (self.q[-1][0] + self.base) if self.q else (now + self.delay)
+                if not self.q:
+                    self.cur_t = now
+                if t_play < now:
+                    t_play = now
+            self.q.append((t_play, float(x), float(y)))
+            if len(self.q) > self.max_depth:
+                self.max_depth = len(self.q)
+            self.n_in += 1
+            self.last_arrival = now
+        self.wake.set()
+
+    def push_rel(self, dx: int, dy: int, ts: float | None = None) -> None:
+        """老主机只发相对位移：从当前目标继续累加，等价于绝对坐标。"""
+        with self.lock:
+            if self.q:
+                bx, by = self.q[-1][1], self.q[-1][2]
+            elif self.cur_valid:
+                bx, by = self.cur_x, self.cur_y
+            else:
+                bx, by = WinInput.cursor_pos()
+        self.push(bx + dx, by + dy, ts)
+
+    def snap(self, x: int | None = None, y: int | None = None) -> None:
+        """立刻定位（跨屏进入、切换屏幕）：清空队列，不做插值。"""
+        with self.lock:
+            self.q.clear()
+            if x is None or y is None:
+                x, y = WinInput.cursor_pos()
+            WinInput.move_to(x, y)
+            self.cur_x, self.cur_y = float(x), float(y)
+            self.cur_t = time.perf_counter()
+            self.emitted = (int(x), int(y))
+            self.cur_valid = True
+            self.n_inject += 1
+
+    def flush(self) -> None:
+        """点击/滚轮前把队列收干，避免「点击落点比指针早」的错位。"""
+        with self.lock:
+            if not self.q:
+                return
+            _, x, y = self.q[-1]
+            self.q.clear()
+            ix, iy = int(round(x)), int(round(y))
+            if self.emitted != (ix, iy):
+                WinInput.move_to(ix, iy)
+                self.emitted = (ix, iy)
+                self.n_inject += 1
+            self.cur_x, self.cur_y = x, y
+            self.cur_t = time.perf_counter()
+
+    # ---------- 播放 ----------
+    def _play(self) -> None:
+        with self.lock:
+            if not self.cur_valid:
+                return
+            now = time.perf_counter()
+            if not self.q:
+                self.play_t = now        # 空闲：播放时钟跟回墙钟，别跑到前面去
+                return
+            self.n_tick += 1             # 分母：有帧可播的 tick
+            # 伺服：队尾样本的排期应落在播放时钟之后约 delay。
+            # 偏厚（突发把排期挤到后面）就短暂加速播放把多余延迟吃掉；
+            # 否则每来一次突发就永久累加几毫秒，几十秒后手感就明显变「肉」。
+            target = max(self.delay, 0.004)
+            err = (self.q[-1][0] - self.play_t) - target
+            # 只做很小的速率修正（±8%），把慢慢渗进来的多余延迟悄悄吃掉；
+            # 调太猛会把节奏弄毛，反而更不丝滑。
+            self.rate = 1.0 + clamp(err / target * 0.10, -0.08, 0.10)
+            self.play_t += self.TICK * self.rate
+            t = self.play_t
+            while self.q and self.q[0][0] <= t:
+                self.cur_t, self.cur_x, self.cur_y = self.q.popleft()
+            if self.q:
+                t1, x1, y1 = self.q[0]
+                span = t1 - self.cur_t
+                r = 1.0 if span <= 1e-6 else (t - self.cur_t) / span
+                r = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+                x = self.cur_x + (x1 - self.cur_x) * r
+                y = self.cur_y + (y1 - self.cur_y) * r
+            else:
+                x, y = self.cur_x, self.cur_y
+            ix, iy = int(round(x)), int(round(y))
+            if self.emitted != (ix, iy):
+                WinInput.move_to(ix, iy)
+                self.emitted = (ix, iy)
+                self.n_inject += 1
+            if not self.q:
+                self.anchor_ts = None    # 这段运动播完了：下一段重新定锚，清掉累积延迟
 
     def run(self) -> None:
-        while not self.stop.is_set():
-            self.ev.wait(0.05)
-            self.ev.clear()
+        boost_thread_priority()
+        begin_precise_timing()
+        timer = PreciseTimer()
+        next_t = time.perf_counter()
+        try:
             while not self.stop.is_set():
-                with self.lock:
-                    if abs(self.px) < 1 and abs(self.py) < 1:
-                        self.px = self.py = 0.0
-                        break
-                    sx = self._step(self.px)
-                    sy = self._step(self.py)
-                    self.px -= sx
-                    self.py -= sy
-                if sx or sy:
-                    WinInput.move_rel(sx, sy, magic=True)
-                time.sleep(self.TICK)
+                if not self.q:
+                    now = time.perf_counter()
+                    self.n_tick += 1
+                    if self.last_arrival and now - self.last_arrival < self.base * 4:
+                        # 刚才还在动就没帧了 = 网络卡顿。保持 2ms 节拍继续等
+                        # （一旦有帧立刻能播），并记录「饥饿」比例供缓冲自适应用。
+                        self.n_starve += 1
+                        self.play_t = now
+                        timer.wait(self.TICK)
+                        next_t = time.perf_counter()
+                        continue
+                    self.wake.clear()
+                    if not self.q:          # 防「清标志」与「入队」交错漏帧
+                        self.wake.wait(0.2)
+                        next_t = time.perf_counter()
+                        if self.stop.is_set():
+                            break
+                        continue
+                next_t += self.TICK
+                now = time.perf_counter()
+                if next_t > now + 0.05:    # 被系统挂起过，别去追
+                    next_t = now + self.TICK
+                if next_t > now:
+                    timer.wait(next_t - now)
+                self._play()
+        finally:
+            timer.close()
+            end_precise_timing()
+
+    def stat_line(self, every: float = 5.0) -> str:
+        with self.lock:
+            n_in, n_inject, n_late = self.n_in, self.n_inject, self.n_late
+            n_tick, n_starve, depth = self.n_tick, self.n_starve, self.max_depth
+            self.n_in = self.n_inject = self.n_late = 0
+            self.n_tick = self.n_starve = 0
+            self.max_depth = 0
+            starve = (n_starve / n_tick) if n_tick else 0.0
+            # 缓冲厚度自寻优（AIMD，避免来回震荡）：
+            # 老是播到「没帧可播」就 +3ms，一直不饿就 -1ms。
+            # 这是「丝滑」与「跟手」之间唯一的旋钮。
+            if self.fixed_delay is None:
+                floor = max(0.006, self.base * 0.9)
+                if starve > 0.01:
+                    self.delay = min(self.delay + 0.003, 0.030)
+                elif starve < 0.001:
+                    self.delay = max(self.delay - 0.001, floor)
+            delay, base = self.delay, self.base
+        if not n_in:
+            return ""
+        return (f"[pace] 收到 {n_in} 帧，注入 {n_inject} 次（{n_inject / every:.0f} 次/s），"
+                f"缓冲 {depth} 帧 / 播放延迟 {delay * 1000:.1f}ms"
+                f"（单帧 {base * 1000:.1f}ms），饥饿 {starve * 100:.1f}%，"
+                f"迟到 {n_late * 100.0 / n_in:.0f}%")
 
 
 class ClipSync:
@@ -311,6 +499,7 @@ class Server:
         self.last_phys = (self.vx, self.vy)
         self.conn: Connection | None = None
         self.hooks = None
+        self.peer_proto = 1      # 握手后确定；<2 的老副机只能收相对位移
         self.hide_cursor = cfg.get("hide_local_cursor", True) is not False
         self.raw_stat = RateStat("主机原始位移")
         self._frac_sy = 0.0     # 纵向按副机分辨率缩放时的小数余量
@@ -336,12 +525,15 @@ class Server:
             if not self.secret or m.get("secret") != self.secret:
                 log("[net] 客户端密钥不匹配或本机未配置密钥，拒绝")
                 return False
+            self.peer_proto = int(m.get("proto", 1) or 1)
             pw = int(m.get("w", 0) or 0)
             ph = int(m.get("h", 0) or 0)
             if pw > 0 and ph > 0:
                 self.pw, self.ph = pw, ph
-            log(f"[net] 客户端接入，屏幕 {self.pw}x{self.ph}，位置={self.side}")
-            self._send({"t": "hello_ack", "w": self.w, "h": self.h})
+            log(f"[net] 客户端接入，屏幕 {self.pw}x{self.ph}，位置={self.side}，"
+                f"协议 v{self.peer_proto}"
+                f"（{'绝对坐标+时间戳' if self.peer_proto >= 2 else '相对位移，建议升级副机'}）")
+            self._send({"t": "hello_ack", "w": self.w, "h": self.h, "proto": PROTO})
             self.last_pong = time.monotonic()
         elif t == "pong":
             now = time.monotonic()
@@ -561,6 +753,16 @@ class Server:
             self.vx = min(self.vx, self.w + max(0, self.pw - 1))
         else:
             self.vx = max(self.vx, -max(0, self.pw - 1))
+        # 绝对坐标：副机指针位置 = 主机指针位置的映射，不经过副机的指针加速度，
+        # 也不会有逐帧取整的累积误差；时间戳让副机按真实采样节奏播放。
+        if self.peer_proto >= 2 and self.pw > 0 and self.ph > 0:
+            px = (self.vx - self.w) if self.side == "right" else (self.pw - 1 + self.vx)
+            py = int(round(self.vy * self._yscale())) if self.axis_scale else int(self.vy)
+            c.send({"t": "mov",
+                    "x": clamp(px, 0, self.pw - 1),
+                    "y": clamp(py, 0, self.ph - 1),
+                    "ts": time.perf_counter()})
+            return
         # 纵向缩放：默认 1:1（和横向一致、跟手且各向同性）；
         # 需要「整块高度对整块高度」的等比映射时把 match_peer_scale 打开
         if self.axis_scale:
@@ -616,32 +818,48 @@ class Client:
         self.rel_stat = RateStat("副机收到位移")
         self._rel_n = 0
         self._rel_t0 = time.perf_counter()
-        self.smooth = None
+        self.pacer: MotionPacer | None = None
+        self.server_proto = 1
         self.clip = ClipSync(lambda o: bool(self.conn and self.conn.send(o)), log)
 
     def _on_msg(self, m: dict):
         t = m.get("t")
         if t == "hello_ack":
-            log(f"[net] 已握手，服务端屏幕 {m.get('w')}x{m.get('h')}")
+            self.server_proto = int(m.get("proto", 1) or 1)
+            log(f"[net] 已握手，服务端屏幕 {m.get('w')}x{m.get('h')}，协议 v{self.server_proto}")
+        elif t == "mov":
+            self._count_motion()
+            x = clamp(int(m.get("x", 0)), 0, max(0, self.w - 1))
+            y = clamp(int(m.get("y", 0)), 0, max(0, self.h - 1))
+            if self.pacer is not None:
+                self.pacer.push(x, y, m.get("ts"))
+            else:
+                WinInput.move_to(x, y)
         elif t == "rel":
-            self.rel_stat.hit()
-            self._rel_n += 1
+            self._count_motion()
             dx, dy = int(m.get("dx", 0)), int(m.get("dy", 0))
-            if self.smooth is not None:
-                self.smooth.add(dx, dy)
+            if self.pacer is not None:
+                self.pacer.push_rel(dx, dy, m.get("ts"))
             else:
                 WinInput.move_rel(dx, dy, magic=True)
         elif t == "abs":
             x = clamp(int(m.get("x", 0)), 0, max(0, self.w - 1))
             y = clamp(int(m.get("y", 0)), 0, max(0, self.h - 1))
-            WinInput.move_abs(int(x * 65535 / max(1, self.w - 1)),
-                              int(y * 65535 / max(1, self.h - 1)))
+            if self.pacer is not None:
+                self.pacer.snap(x, y)
+            else:
+                WinInput.move_abs(int(x * 65535 / max(1, self.w - 1)),
+                                  int(y * 65535 / max(1, self.h - 1)))
         elif t == "btn":
             code = m.get("code", "")
             flags = BTN_TO_FLAGS.get(code)
             if flags:
+                if self.pacer is not None:
+                    self.pacer.flush()   # 先把指针落到最新位置，再点
                 WinInput.button(flags, int(m.get("data", 0)))
         elif t == "wheel":
+            if self.pacer is not None:
+                self.pacer.flush()
             WinInput.wheel(int(m.get("d", 0)), bool(m.get("h")))
         elif t == "key":
             WinInput.key(int(m.get("vk", 0)), int(m.get("scan", 0)),
@@ -665,13 +883,43 @@ class Client:
         log("[net] 与服务端断开，重连中…")
         self.conn = None
 
+    def _count_motion(self):
+        self.rel_stat.hit()
+        self._rel_n += 1
+
+    def _make_pacer(self) -> "MotionPacer | None":
+        mode = self.cfg.get("motion_pacing", "auto")
+        if mode is False or (isinstance(mode, (int, float)) and not isinstance(mode, bool) and mode <= 0):
+            log("[pace] 位移播放已关闭（逐帧直通，延迟最低但不抗抖动）")
+            return None
+        if str(mode).strip().lower() in ("false", "off", "no", "0"):
+            log("[pace] 位移播放已关闭（逐帧直通，延迟最低但不抗抖动）")
+            return None
+        delay = None
+        if isinstance(mode, (int, float)) and not isinstance(mode, bool):
+            delay = float(mode)          # 固定播放延迟（毫秒）
+        p = MotionPacer(log, delay)
+        p.start()
+        how = f"固定 {delay:g}ms" if delay is not None else "自适应延迟"
+        log(f"[pace] 位移播放已开启（{how}）：到达抖动会被队列吸收，"
+            f"副机指针按主机真实节奏匀速走；觉得不跟手把 motion_pacing 设为 false")
+        return p
+
+    def _pace_stat(self):
+        while not self.stop.is_set():
+            self.stop.wait(5.0)
+            p = self.pacer
+            if p is not None:
+                line = p.stat_line()
+                if line:
+                    log(line)
+
     def run(self):
         threading.Thread(target=self.clip.loop, daemon=True, name="clip").start()
         threading.Thread(target=self.rel_stat.loop, daemon=True, name="stat").start()
-        if self.cfg.get("smooth_motion", False) is True:
-            self.smooth = MotionSmoother()
-            self.smooth.start()
-            log("[smooth] 位移插值已开启（每 4ms 摊一半），如觉得不跟手可在配置里关掉")
+        self.pacer = self._make_pacer()
+        if self.pacer is not None:
+            threading.Thread(target=self._pace_stat, daemon=True, name="pacestat").start()
         log(f"客户端就绪：本机 {self.w}x{self.h}，连接 {self.host}:{self.port}")
         log("Ctrl+C 退出")
         while not self.stop.is_set():
@@ -680,7 +928,7 @@ class Client:
                                        self._on_close, log, self.stop)
                 self.conn = c
                 c.send({"t": "hello", "secret": self.secret,
-                        "w": self.w, "h": self.h})
+                        "w": self.w, "h": self.h, "proto": PROTO})
                 c.wait()
             except RuntimeError:
                 break
@@ -690,8 +938,9 @@ class Client:
         self.stop.set()
         self.clip.stop.set()
         self.rel_stat.stop.set()
-        if self.smooth is not None:
-            self.smooth.stop.set()
+        if self.pacer is not None:
+            self.pacer.stop.set()
+            self.pacer.wake.set()
         log("客户端已退出")
 
 
@@ -777,7 +1026,8 @@ TEMPLATES = {
     "client": {
         "role": "client", "server_ip": "192.168.1.100",
         "port": 9999, "secret": "",
-        "smooth_motion": False,
+        # "auto"=自适应播放延迟（默认，最顺）/ 数字=固定毫秒 / false=逐帧直通（延迟最低）
+        "motion_pacing": "auto",
     },
 }
 
@@ -867,6 +1117,8 @@ def main():
         sys.setswitchinterval(0.0005)
     except Exception:
         pass
+    # 系统默认时钟节拍 15.6ms，会把「按毫秒插值/等待」全变成 15.6ms 的大跳
+    begin_precise_timing()
     heal_cursor_state()
 
     if cmd == "selftest":

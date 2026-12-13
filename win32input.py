@@ -278,6 +278,23 @@ kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
 kernel32.GlobalUnlock.restype = wintypes.BOOL
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+kernel32.CreateWaitableTimerExW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                           wintypes.DWORD, wintypes.DWORD]
+kernel32.CreateWaitableTimerExW.restype = wintypes.HANDLE
+kernel32.SetWaitableTimer.argtypes = [wintypes.HANDLE, ctypes.POINTER(ctypes.c_longlong),
+                                      wintypes.LONG, ctypes.c_void_p, ctypes.c_void_p,
+                                      wintypes.BOOL]
+kernel32.SetWaitableTimer.restype = wintypes.BOOL
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+kernel32.WaitForSingleObject.restype = wintypes.DWORD
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+
+winmm = ctypes.WinDLL("winmm", use_last_error=True)
+winmm.timeBeginPeriod.argtypes = [wintypes.UINT]
+winmm.timeBeginPeriod.restype = wintypes.UINT
+winmm.timeEndPeriod.argtypes = [wintypes.UINT]
+winmm.timeEndPeriod.restype = wintypes.UINT
 
 
 def set_show_cursor(visible: bool, attempts: int = 16) -> int:
@@ -309,6 +326,79 @@ def boost_thread_priority(level: int = THREAD_PRIORITY_ABOVE_NORMAL) -> None:
         kernel32.SetThreadPriority(kernel32.GetCurrentThread(), int(level))
     except Exception:
         pass
+
+
+# ---------------- 高精度定时 ----------------
+# 默认系统时钟节拍是 15.6ms：不调 timeBeginPeriod，Sleep(2ms)/Event.wait(2ms)
+# 实际会睡到下一个节拍，「每 2ms 插值一次」就变成 15.6ms 一次大跳，比不插值更卡。
+TIMER_ALL_ACCESS = 0x1F0003
+CREATE_WAITABLE_TIMER_HIGH_RESOLUTION = 0x0002
+_TIMER_LOCK = threading.Lock()
+_TIMER_USERS = 0
+
+
+def begin_precise_timing() -> None:
+    """本进程把系统定时器最小分辨率提到 1ms（引用计数，可重入）。"""
+    global _TIMER_USERS
+    with _TIMER_LOCK:
+        if _TIMER_USERS == 0:
+            try:
+                winmm.timeBeginPeriod(1)
+            except Exception:
+                pass
+        _TIMER_USERS += 1
+
+
+def end_precise_timing() -> None:
+    global _TIMER_USERS
+    with _TIMER_LOCK:
+        if _TIMER_USERS > 0:
+            _TIMER_USERS -= 1
+            if _TIMER_USERS == 0:
+                try:
+                    winmm.timeEndPeriod(1)
+                except Exception:
+                    pass
+
+
+class PreciseTimer:
+    """亚毫秒级等待器：Win10 1803+ 的高分辨率可等待定时器，失败退回 sleep。"""
+
+    def __init__(self):
+        self.h = None
+        try:
+            self.h = kernel32.CreateWaitableTimerExW(
+                None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS)
+        except Exception:
+            self.h = None
+        if not self.h:
+            try:
+                self.h = kernel32.CreateWaitableTimerExW(None, None, 0, TIMER_ALL_ACCESS)
+            except Exception:
+                self.h = None
+        self._due = ctypes.c_longlong(0)
+
+    def wait(self, seconds: float) -> None:
+        if seconds <= 0:
+            return
+        if not self.h:
+            time.sleep(seconds)
+            return
+        # 负值表示相对时间，单位 100ns
+        self._due.value = -int(seconds * 1e7)
+        try:
+            kernel32.SetWaitableTimer(self.h, ctypes.byref(self._due), 0, None, None, False)
+            kernel32.WaitForSingleObject(self.h, 0xFFFFFFFF if seconds > 5 else int(seconds * 1000) + 50)
+        except Exception:
+            time.sleep(seconds)
+
+    def close(self) -> None:
+        if self.h:
+            try:
+                kernel32.CloseHandle(self.h)
+            except Exception:
+                pass
+            self.h = None
 
 
 def make_blank_cursor():
@@ -395,6 +485,18 @@ class WinInput:
         inp.mi.dx, inp.mi.dy = int(dx), int(dy)
         inp.mi.dwExtraInfo = MAGIC if magic else 0
         WinInput._send(inp)
+
+    @staticmethod
+    def move_to(x: int, y: int) -> None:
+        """绝对定位（SetCursorPos）：不走指针加速度换算，也不产生输入事件。
+
+        插值播放时每次只走 1~2px，用 SendInput 反而贵；SetCursorPos 是直接的
+        定位调用（几微秒），落点精确等于主机算出来的坐标。
+        """
+        try:
+            user32.SetCursorPos(int(x), int(y))
+        except Exception:
+            pass
 
     @staticmethod
     def move_abs(nx: int, ny: int) -> None:
