@@ -69,6 +69,7 @@ class MotionPacer(threading.Thread):
         self.n_off = 0                # 有补偿量的 tick 数（占比即「预测量」）
         self.sum_off = 0.0            # |补偿| 累计，用来报平均补偿像素
         self.off_active = False
+        self.pend_ticks = 0           # 空队列下「收回补偿」已跑的节拍数（兜底用）
         try:
             self.scr = WinInput.screen_size()
         except Exception:
@@ -232,36 +233,43 @@ class MotionPacer(threading.Thread):
             if not self.cur_valid:
                 return
             now = time.perf_counter()
-            if not self.q:
-                self.play_t = now        # 空闲：播放时钟跟回墙钟，别跑到前面去
-                return
-            self.n_tick += 1             # 分母：有帧可播的 tick
-            # 伺服：队尾样本的排期应落在播放时钟之后约 delay。
-            # 偏厚（突发把排期挤到后面）就短暂加速播放把多余延迟吃掉；
-            # 否则每来一次突发就永久累加几毫秒，几十秒后手感就明显变「肉」。
-            target = max(self.delay, 0.004)
-            err = (self.q[-1][0] - self.play_t) - target
-            # 只做很小的速率修正（±8%），把慢慢渗进来的多余延迟悄悄吃掉；
-            # 调太猛会把节奏弄毛，反而更不丝滑。
-            self.rate = 1.0 + clamp(err / target * 0.10, -0.08, 0.10)
-            self.play_t += self.TICK * self.rate
-            t = self.play_t
-            while self.q and self.q[0][0] <= t:
-                self.cur_t, self.cur_x, self.cur_y = self.q.popleft()
-            if self.q:
-                t1, x1, y1 = self.q[0]
-                span = t1 - self.cur_t
-                r = 1.0 if span <= 1e-6 else (t - self.cur_t) / span
-                r = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
-                x = self.cur_x + (x1 - self.cur_x) * r
-                y = self.cur_y + (y1 - self.cur_y) * r
+            live = bool(self.q)
+            if live:
+                self.n_tick += 1         # 分母：有帧可播的 tick
+                # 伺服：队尾样本的排期应落在播放时钟之后约 delay。
+                # 偏厚（突发把排期挤到后面）就短暂加速播放把多余延迟吃掉；
+                # 否则每来一次突发就永久累加几毫秒，几十秒后手感就明显变「肉」。
+                target = max(self.delay, 0.004)
+                err = (self.q[-1][0] - self.play_t) - target
+                # 只做很小的速率修正（±8%），把慢慢渗进来的多余延迟悄悄吃掉；
+                # 调太猛会把节奏弄毛，反而更不丝滑。
+                self.rate = 1.0 + clamp(err / target * 0.10, -0.08, 0.10)
+                self.play_t += self.TICK * self.rate
+                t = self.play_t
+                while self.q and self.q[0][0] <= t:
+                    self.cur_t, self.cur_x, self.cur_y = self.q.popleft()
+                if self.q:
+                    t1, x1, y1 = self.q[0]
+                    span = t1 - self.cur_t
+                    r = 1.0 if span <= 1e-6 else (t - self.cur_t) / span
+                    r = 0.0 if r < 0.0 else (1.0 if r > 1.0 else r)
+                    x = self.cur_x + (x1 - self.cur_x) * r
+                    y = self.cur_y + (y1 - self.cur_y) * r
+                else:
+                    x, y = self.cur_x, self.cur_y
             else:
+                # 队列已播空：停在最后目标上，但仍然要走一遍「补偿收缩」。
+                # 这是回弹最关键的一段——剩下的超前量必须在这里平滑退掉，
+                # 否则只能靠 _settle 一键跳回，那就是肉眼可见的瞬移。
+                self.play_t = now        # 空闲：播放时钟跟回墙钟，别跑到前面去
                 x, y = self.cur_x, self.cur_y
             # 预测补偿：缓冲 delay 意味着「现在播的是 delay 之前的位置」，
             # 用卡尔曼估的速度把它往前推，视觉上追平主机当前指针。
+            # 队列空 = 再没有待播位移（手停了），此时必须让补偿收回去。
             ox = oy = 0.0
             if self.predict is not None:
-                ox, oy = self.predict.offset(self.delay + 0.0015)
+                ox, oy = self.predict.offset(self.delay + 0.0015, now,
+                                             starved=not live)
             if ox or oy:
                 x += ox
                 y += oy
@@ -278,7 +286,7 @@ class MotionPacer(threading.Thread):
                 WinInput.move_to(ix, iy)
                 self.emitted = (ix, iy)
                 self.n_inject += 1
-            if not self.q:
+            if live and not self.q:
                 self.anchor_ts = None    # 这段运动播完了：下一段重新定锚，清掉累积延迟
 
     def run(self) -> None:
@@ -291,6 +299,17 @@ class MotionPacer(threading.Thread):
                 if not self.q:
                     now = time.perf_counter()
                     self.n_tick += 1
+                    # 补偿残留：继续按 2ms 节拍平滑收回，别丢给 _settle 一键跳回。
+                    # 兜底 150 拍（≈300ms），防止 pending 卡住时死循环。
+                    if (self.predict is not None and self.predict.pending()
+                            and self.pend_ticks < 150):
+                        self.pend_ticks += 1
+                        self.n_starve += 1
+                        self._play()
+                        timer.wait(self.TICK)
+                        next_t = time.perf_counter()
+                        continue
+                    self.pend_ticks = 0
                     if self.last_arrival and now - self.last_arrival < self.base * 4:
                         # 刚才还在动就没帧了 = 网络卡顿。保持 2ms 节拍继续等
                         # （一旦有帧立刻能播），并记录「饥饿」比例供缓冲自适应用。

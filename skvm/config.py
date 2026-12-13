@@ -28,7 +28,8 @@ TEMPLATES = {
         # "auto"=自适应播放延迟（默认，最顺）/ 数字=固定毫秒 / false=逐帧直通（延迟最低）
         "motion_pacing": "auto",
         # 轨迹预测：用卡尔曼把「缓冲造成的一帧滞后」用速度外推补回来。
-        # "auto"=跟着播放延迟走（默认）/ 数字=固定补偿毫秒 / false=关（最保守）
+        # "auto"=跟着播放延迟走（默认，补偿上限 8px、停顿 30ms 内平滑退回）
+        # 数字=固定补偿毫秒 / false=关（最保守）
         "motion_predict": "auto",
         # 不被主机控制时隐藏副机本机指针（副机自己接了鼠标/触摸板要单独用时设 false）
         "hide_cursor_when_idle": True,
