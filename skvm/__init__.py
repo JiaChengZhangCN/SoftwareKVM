@@ -12,4 +12,4 @@
     外部      win32input（Win32 封装）/ protocol（帧协议）/ predict（卡尔曼）
 """
 
-__version__ = "1.9.1"
+__version__ = "1.9.2"

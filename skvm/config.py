@@ -26,6 +26,7 @@ TEMPLATES = {
         "role": "client", "server_ip": "192.168.1.100",
         "port": 9999, "secret": "",
         # "auto"=自适应播放延迟（默认，最顺）/ 数字=固定毫秒 / false=逐帧直通（延迟最低）
+        # 有线链路可以把两项都关掉：kvm.exe wired on（见 README「有线链路」）
         "motion_pacing": "auto",
         # 轨迹预测：用卡尔曼把「缓冲造成的一帧滞后」用速度外推补回来。
         # "auto"=跟着播放延迟走（默认，补偿上限 8px、停顿 30ms 内平滑退回）

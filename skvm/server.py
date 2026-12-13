@@ -8,6 +8,8 @@ import subprocess
 import threading
 import time
 
+from collections import deque
+
 from .buttons import WPARAM_TO_BTN
 from .clipboard import ClipSync
 from .constants import PROTO
@@ -15,7 +17,7 @@ from .cursor import clear_hidden, mark_hidden
 from .logutil import log
 from .protocol import Connection
 from .stats import RateStat
-from .util import clamp
+from .util import clamp, link_grade, local_ipv4
 from .win32input import (
     LLKHF_EXTENDED, LLKHF_UP, MAGIC, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_XBUTTONDOWN, WM_XBUTTONUP,
@@ -58,7 +60,10 @@ class Server:
         self.raw_stat = RateStat("主机原始位移")
         self._frac_sy = 0.0     # 纵向按副机分辨率缩放时的小数余量
         self.rtt = None         # 往返时延（秒），对端回报后才有效
+        self.rtts = deque(maxlen=60)   # 最近 60 次 RTT，用来算分位数与抖动
+        self._hz_told = False   # 是否已提示过「鼠标轮询率偏低」
         self.peer_hz = None     # 副机最近的注入帧率
+        self.peer_buf = None    # 副机当前播放缓冲（毫秒）；0 = 直通
         self.axis_scale = cfg.get("match_peer_scale", False) is True
         self.suppress_raw_until = 0.0
         self._frac_x = 0.0
@@ -95,8 +100,11 @@ class Server:
             try:
                 if m.get("ts"):
                     self.rtt = max(0.0, time.perf_counter() - float(m["ts"]))
+                    self.rtts.append(self.rtt)
                 if m.get("hz") is not None:
                     self.peer_hz = int(m["hz"])
+                if m.get("buf") is not None:
+                    self.peer_buf = float(m["buf"])
             except (TypeError, ValueError):
                 pass
         elif t == "clip":
@@ -119,6 +127,12 @@ class Server:
         s.listen(1)
         s.settimeout(0.5)
         log(f"[net] 监听 0.0.0.0:{self.port}，等待客户端连接…")
+        addrs = local_ipv4()
+        if addrs:
+            log("[net] 本机 IPv4：" + " / ".join(
+                f"{ip}{'（默认出口）' if d else ''}" for ip, d in addrs))
+            log("[net] 副机的 server_ip 要填「默认出口」这个。"
+                "若 ipconfig 里还有 169.254 开头的地址（蓝牙/虚拟网卡），那个连不通")
         hint = firewall_hint()
         if hint:
             log(hint)
@@ -153,15 +167,54 @@ class Server:
                 self.force_local("心跳超时")
             self.stop.wait(2.0)
 
+    def _link_line(self) -> str | None:
+        """把三段延迟拼成一行；没有可用数据时返回 None。"""
+        raw = list(self.rtts)
+        med = self.raw_stat.med
+        parts = []
+        if raw:
+            srt = sorted(raw)
+            p50 = srt[len(srt) // 2] * 1000
+            p95 = srt[min(len(srt) - 1, int(len(srt) * 0.95))] * 1000
+            # 抖动必须按时间序算：相邻两次的差，排序后就失去意义了
+            jit = (sum(abs(a - b) for a, b in zip(raw[1:], raw))
+                   / max(1, len(raw) - 1) * 1000)
+            parts.append(f"RTT p50 {p50:.2f}ms / p95 {p95:.2f}ms / 抖动 {jit:.2f}ms"
+                         f"（{link_grade(p95, jit)}）")
+        else:
+            parts.append("RTT 未知（副机版本旧，需 1.7+）")
+        if self.peer_buf is not None:
+            parts.append(f"副机缓冲 {self.peer_buf:.1f}ms"
+                         f"{'（直通）' if self.peer_buf <= 0 else ''}")
+        if self.peer_hz is not None:
+            parts.append(f"副机注入 {self.peer_hz} 帧/s")
+        if med > 0:
+            parts.append(f"主机采样 {med * 1000:.1f}ms（{1 / med:.0f}Hz）")
+        return "[link] " + " · ".join(parts) if parts else None
+
     def _link_stat(self):
-        """控制对端时打一行链路指标：RTT + 副机实际注入帧率。"""
+        """每 5 秒打一行「延迟分段」，用来判断瓶颈到底在哪一环。
+
+        一段跨屏延迟是三段串联：主机采样栅格（鼠标轮询率）→ 网络 RTT →
+        副机播放缓冲。只报一个瞬时 RTT 根本看不出问题出在哪一段，
+        所以这里三段一起报，末尾才是能直接动手改的地方。
+        """
         while not self.stop.is_set():
             self.stop.wait(5.0)
             c = self.conn
-            if c and c.alive and self.active == "peer":
-                rtt = f"{self.rtt * 1000:.1f}ms" if self.rtt is not None else "未知（副机版本旧）"
-                hz = f"{self.peer_hz} 帧/s" if self.peer_hz is not None else "未知（副机版本旧）"
-                log(f"[stat] 链路：RTT {rtt}，副机注入 {hz}")
+            if not (c and c.alive and self.active == "peer"):
+                continue
+            line = self._link_line()
+            if line:
+                log(line)
+            # 采样栅格是整条链路的物理下限：125Hz 鼠标每 8ms 才产生一个新位置，
+            # 后面串多少段优化都不如把轮询率提上去。
+            med = self.raw_stat.med
+            if med >= 0.0065 and not self._hz_told:
+                self._hz_told = True
+                log(f"[link] 主机鼠标上报 {1 / med:.0f}Hz（{med * 1000:.0f}ms 一帧），"
+                    "这比网络与算法的影响都大：在鼠标驱动里把轮询率设成 1000Hz，"
+                    "单帧降到 1ms，跨屏跟手程度会有肉眼可见的变化")
 
     # ---------- 跨屏切换 ----------
     def _cursor_hidden(self, hidden: bool) -> None:

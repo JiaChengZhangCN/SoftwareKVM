@@ -23,7 +23,57 @@ USAGE = """软件KVM —— 一套鼠标键盘控制两台 Windows 电脑
     python kvm.py selftest               环境自检
     python kvm.py cursortest             验证本机光标隐藏（6 秒）
     python kvm.py buttontest [秒数]      按键诊断：侧键/多功能键真实发出什么
+    python kvm.py wired on|off           副机切「有线直通」/「自适应缓冲」
 """
+
+
+def wired_cmd(action: str, cfg_path: str | None = None) -> int:
+    """在「有线直通」与「自适应缓冲」之间切换（只影响副机）。
+
+    有线链路（千兆 / Thunderbolt）的 RTT 抖动常在 0.5ms 以内，这时播放器的
+    自适应缓冲反而是负担：它的下限是 0.9 个采样帧，125Hz 鼠标就是 7.2ms，
+    比「收到就注入」慢了整整一个采样周期。所以有线场景应当关掉缓冲与预测。
+    """
+    path = cfg_path or os.path.join(HERE, "config.json")
+    if not os.path.isabs(path):
+        path = os.path.join(HERE, path)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except OSError as e:
+        print(f"读不到配置文件：{e}\n{path}")
+        return 1
+    except json.JSONDecodeError as e:
+        print(f"配置文件格式错误：{e}\n{path}")
+        return 1
+    if not isinstance(cfg, dict):
+        print(f"配置文件内容不是对象，请检查：{path}")
+        return 1
+
+    key = action.strip().lower()
+    if key in ("on", "wired", "直通"):
+        cfg["motion_pacing"] = False
+        cfg["motion_predict"] = False
+        desc = "有线直通：逐帧注入，无缓冲、无预测（延迟最低）"
+    elif key in ("off", "auto", "自适应"):
+        cfg["motion_pacing"] = "auto"
+        cfg["motion_predict"] = "auto"
+        desc = "自适应缓冲：抗抖动优先（WiFi / 跨交换机 / 虚拟网卡）"
+    else:
+        print("用法：kvm.exe wired on|off")
+        return 2
+
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+    except OSError as e:
+        print(f"写入失败：{e}")
+        return 1
+    print(f"已切换为{desc}")
+    if str(cfg.get("role") or "").lower() != "client":
+        print(f"注意：当前配置 role={cfg.get('role')!r}，这两项只在副机（client）端生效")
+    print(f"已写入 {path}，重启程序后生效")
+    return 0
 
 
 def _engine_run(engine):
@@ -67,6 +117,11 @@ def main():
             except ValueError:
                 secs = 0.0
         sys.exit(0 if buttontest(secs) else 1)
+
+    if cmd == "wired":
+        _attach_console()
+        sys.exit(wired_cmd(argv[1] if len(argv) > 1 else "on",
+                           argv[2] if len(argv) > 2 else None))
 
     if cmd not in ("", "tray", "server", "client"):
         _attach_console()

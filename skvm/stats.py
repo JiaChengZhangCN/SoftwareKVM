@@ -22,6 +22,7 @@ class RateStat:
         self.count = 0
         self.last = None
         self.gaps = deque(maxlen=5000)
+        self.med = 0.0          # 最近一次统计出的中位间隔（秒）＝鼠标实际上报周期
         self.lock = threading.Lock()
         self.stop = threading.Event()
 
@@ -48,6 +49,7 @@ class RateStat:
             if not active:
                 continue
             med = active[len(active) // 2]
+            self.med = med
             cont = [g for g in active if g <= med * 3.5]
             p95 = cont[int(len(cont) * 0.95)] if cont else 0.0
             jit = sum(1 for g in cont if g > med * 2.0)   # 抖动：间距超过两倍周期

@@ -36,6 +36,9 @@ class Client:
         self._rel_t0 = time.perf_counter()
         self.pacer: MotionPacer | None = None
         self.server_proto = 1
+        # run() 里才真正建出来；先给 None，否则任何在 run 之前到达的消息
+        # 都会在 self.pacer is not None 上抛 AttributeError
+        self.pacer = None
         self._unknown_btns: set[str] = set()
         # 不被控制时隐藏本机光标（副机没有自己的键鼠时，留个假指针只会干扰视线）
         self.hide_cursor = cfg.get("hide_cursor_when_idle", True) is not False
@@ -103,7 +106,10 @@ class Client:
                 hz = int(self._rel_n / elapsed) if elapsed > 0.05 else 0
                 self._rel_n = 0
                 self._rel_t0 = now
-                self.conn.send({"t": "pong", "ts": m.get("ts"), "hz": hz})
+                # 把播放缓冲一起回报：主机侧才能把「延迟」拆成
+                # 采样栅格 / 网络 RTT / 副机缓冲 三段，而不是只看一个 RTT。
+                buf = round(self.pacer.delay * 1000, 1) if self.pacer is not None else 0.0
+                self.conn.send({"t": "pong", "ts": m.get("ts"), "hz": hz, "buf": buf})
         elif t == "focus":
             # 每次接管前先清掉上次可能残留的按住状态（Ctrl/Shift/鼠标键）
             self._release_stuck()
