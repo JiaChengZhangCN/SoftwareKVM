@@ -85,6 +85,14 @@ WS_POPUP = 0x80000000
 WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000080, 0x00000020, 0x08000000
 WM_APP_CURSOR = 0x8002
 SMTO_ABORTIFHUNG = 0x0002
+SPI_SETCURSORS = 0x0057
+SPIF_SENDCHANGE = 0x0002
+THREAD_PRIORITY_ABOVE_NORMAL = 1
+
+# 需要一起换成透明光标的系统光标 ID（箭头/I 形/忙/十字/缩放手柄…）
+CURSOR_IDS = (32512, 32513, 32514, 32515, 32516,
+              32642, 32643, 32644, 32645, 32646,
+              32648, 32649, 32650, 32651)
 
 VK_SHIFT, VK_CONTROL, VK_MENU = 0x10, 0x11, 0x12
 VK_END = 0x23
@@ -254,6 +262,13 @@ user32.SendMessageTimeoutW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WP
                                        wintypes.LPARAM, wintypes.UINT, wintypes.UINT,
                                        ctypes.POINTER(ctypes.c_size_t)]
 user32.SendMessageTimeoutW.restype = LRESULT
+user32.SystemParametersInfoW.argtypes = [wintypes.UINT, wintypes.UINT,
+                                         ctypes.c_void_p, wintypes.UINT]
+user32.SystemParametersInfoW.restype = wintypes.BOOL
+kernel32.SetThreadPriority.argtypes = [wintypes.HANDLE, ctypes.c_int]
+kernel32.SetThreadPriority.restype = wintypes.BOOL
+kernel32.GetCurrentThread.argtypes = []
+kernel32.GetCurrentThread.restype = wintypes.HANDLE
 
 kernel32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
 kernel32.GlobalAlloc.restype = wintypes.HGLOBAL
@@ -286,6 +301,57 @@ def cursor_showing() -> bool | None:
     if not user32.GetCursorInfo(ctypes.byref(ci)):
         return None
     return bool(ci.flags & CURSOR_SHOWING)
+
+
+def boost_thread_priority(level: int = THREAD_PRIORITY_ABOVE_NORMAL) -> None:
+    """把当前线程提到 ABOVE_NORMAL，降低输入链路的调度抖动。"""
+    try:
+        kernel32.SetThreadPriority(kernel32.GetCurrentThread(), int(level))
+    except Exception:
+        pass
+
+
+def make_blank_cursor():
+    """全透明光标：AND 全 1（保留屏幕）、XOR 全 0（不反色）。
+
+    必须用 CreateCursor —— CreateIconIndirect 造的句柄 SetSystemCursor 不认。
+    """
+    cw = user32.GetSystemMetrics(SM_CXCURSOR) or 32
+    ch = user32.GetSystemMetrics(SM_CYCURSOR) or 32
+    stride = (cw + 31) >> 2
+    size = stride * ch
+    and_mask = (ctypes.c_ubyte * size)(*([0xFF] * size))
+    xor_mask = (ctypes.c_ubyte * size)(*([0x00] * size))
+    return user32.CreateCursor(None, 0, 0, cw, ch,
+                               ctypes.cast(and_mask, ctypes.c_void_p),
+                               ctypes.cast(xor_mask, ctypes.c_void_p))
+
+
+def hide_system_cursors() -> int:
+    """把常见系统光标换成全透明版本，返回成功替换的个数。
+
+    这是唯一能真正让指针消失的做法：其它线程/窗口画的是系统光标，
+    SetSystemCursor 换的是它们共用的那张位图。句柄由系统接管销毁。
+    """
+    ok = 0
+    for cid in CURSOR_IDS:
+        h = make_blank_cursor()
+        if not h:
+            continue
+        try:
+            if user32.SetSystemCursor(h, cid):
+                ok += 1
+        except Exception:
+            pass
+    return ok
+
+
+def restore_system_cursors() -> bool:
+    """从注册表里重载用户的光标方案（含自定义主题）。"""
+    try:
+        return bool(user32.SystemParametersInfoW(SPI_SETCURSORS, 0, None, SPIF_SENDCHANGE))
+    except Exception:
+        return False
 
 
 class WinInput:
@@ -432,6 +498,7 @@ class HookEngine(threading.Thread):
         self.hider = None          # 盖满虚拟屏幕的「藏光标」窗口
         self.blank = None          # 全透明光标句柄
         self.cursor_hidden = False
+        self._rawbuf = ctypes.create_string_buffer(256)
         self._ready = threading.Event()
         self._stop_flag = False
         self._cls_atom = None
@@ -442,6 +509,7 @@ class HookEngine(threading.Thread):
         self._key_proc = HOOKPROC(self._key_proc)
 
     def run(self) -> None:
+        boost_thread_priority()
         hinst = kernel32.GetModuleHandleW(None)
         cls = WNDCLASSW()
         cls.style = 0
@@ -485,17 +553,9 @@ class HookEngine(threading.Thread):
 
     # ---------- 藏光标：透明光标 + 满屏透明窗口 + 鼠标抓取 ----------
     def _create_hider(self, hinst) -> None:
-        cw = user32.GetSystemMetrics(SM_CXCURSOR) or 32
-        ch = user32.GetSystemMetrics(SM_CYCURSOR) or 32
-        stride = (cw + 31) >> 2
-        size = stride * ch
-        and_mask = (ctypes.c_ubyte * size)(*([0xFF] * size))   # AND 全 1：保留屏幕
-        xor_mask = (ctypes.c_ubyte * size)(*([0x00] * size))   # XOR 全 0：不反色
-        self.blank = user32.CreateCursor(hinst, 0, 0, cw, ch,
-                                         ctypes.cast(and_mask, ctypes.c_void_p),
-                                         ctypes.cast(xor_mask, ctypes.c_void_p))
+        self.blank = make_blank_cursor()
         if not self.blank:
-            self.log("[cursor] 透明光标创建失败，将只用 ShowCursor 尝试隐藏")
+            self.log("[cursor] 透明光标创建失败，将只用系统光标替换尝试隐藏")
             return
 
         hcls = WNDCLASSW()
@@ -523,6 +583,9 @@ class HookEngine(threading.Thread):
             return
         try:
             if hide:
+                # 主手段：把系统光标位图换成全透明（对其它进程的窗口同样生效）
+                replaced = hide_system_cursors()
+                # 备用手段：满屏透明窗口 + 抓取，窗口类光标也是透明的
                 if self.hider:
                     user32.SetWindowPos(self.hider, wintypes.HWND(HWND_BOTTOM), 0, 0, 0, 0,
                                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
@@ -531,18 +594,33 @@ class HookEngine(threading.Thread):
                         user32.SetCursor(self.blank)
                 count = set_show_cursor(False)
                 self.cursor_hidden = True
-                self.log(f"[cursor] 本机光标已隐藏 counter={count} "
-                         f"capture={'本窗口' if self.hider and user32.GetCapture() == self.hider else '未获取'}")
+                self._repaint_cursor()
+                self.log(f"[cursor] 本机光标已隐藏（透明系统光标 {replaced} 个，"
+                         f"ShowCursor={count}，capture={'是' if self.hider and user32.GetCapture() == self.hider else '否'}）")
             else:
+                restored = restore_system_cursors()
                 count = set_show_cursor(True)
                 if self.hider:
                     if user32.GetCapture() == self.hider:
                         user32.ReleaseCapture()
                     user32.ShowWindow(self.hider, SW_HIDE)
                 self.cursor_hidden = False
-                self.log(f"[cursor] 本机光标已恢复 counter={count}")
+                self._repaint_cursor()
+                self.log(f"[cursor] 本机光标已恢复（重载方案={'OK' if restored else '失败'}，ShowCursor={count}）")
         except Exception as e:
             self.log(f"[cursor] 光标切换异常: {e}")
+
+    def _repaint_cursor(self) -> None:
+        """换完光标位图后必须让系统重画一次，否则指针形状不会更新。
+
+        注入一个绝对定位的「原地移动」（带 MAGIC，钩子放行、Raw Input 忽略），
+        系统处理这次鼠标输入时会重新取光标形状。
+        """
+        try:
+            x, y = WinInput.cursor_pos()
+            WinInput.warp_cursor(x, y, magic=True)
+        except Exception:
+            pass
 
     def set_cursor_hidden(self, hidden: bool, wait: bool = True) -> None:
         """线程安全：切到钩子线程去执行隐藏/恢复。"""
@@ -621,20 +699,18 @@ class HookEngine(threading.Thread):
             self._apply_cursor(bool(wParam))
             return 0
         if msg == WM_INPUT:
-            size = wintypes.UINT(0)
-            user32.GetRawInputData(wintypes.HANDLE(lParam), RID_INPUT, None,
-                                   ctypes.byref(size), ctypes.sizeof(RAWINPUTHEADER))
-            if size.value:
-                buf = ctypes.create_string_buffer(size.value)
-                got = user32.GetRawInputData(wintypes.HANDLE(lParam), RID_INPUT, buf,
-                                             ctypes.byref(size), ctypes.sizeof(RAWINPUTHEADER))
-                if got == size.value:
-                    ri = ctypes.cast(buf, ctypes.POINTER(RAWINPUT)).contents
-                    if ri.header.dwType == RIM_TYPEMOUSE and ri.data.usFlags & 1 == 0:
-                        try:
-                            self.on_raw(ri.data.lLastX, ri.data.lLastY)
-                        except Exception:
-                            pass
+            # 单次调用 + 复用缓冲区：每条位移少一次系统调用和一次分配
+            size = wintypes.UINT(256)
+            got = user32.GetRawInputData(wintypes.HANDLE(lParam), RID_INPUT,
+                                         self._rawbuf, ctypes.byref(size),
+                                         ctypes.sizeof(RAWINPUTHEADER))
+            if got not in (0, 0xFFFFFFFF) and got >= ctypes.sizeof(RAWINPUT):
+                ri = ctypes.cast(self._rawbuf, ctypes.POINTER(RAWINPUT)).contents
+                if ri.header.dwType == RIM_TYPEMOUSE and ri.data.usFlags & 1 == 0:
+                    try:
+                        self.on_raw(ri.data.lLastX, ri.data.lLastY)
+                    except Exception:
+                        pass
             return 0
         if msg == WM_DESTROY:
             return 0

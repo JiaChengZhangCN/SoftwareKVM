@@ -35,3 +35,6 @@ desktop.ini
 
 # ---------- 临时试验脚本 ----------
 _lab/
+
+# 运行时状态文件
+cursor_hidden.flag

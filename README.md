@@ -33,9 +33,12 @@
 
 - `WH_MOUSE_LL` / `WH_KEYBOARD_LL` 低层钩子捕获物理输入
 - 鼠标离开主机屏幕边缘后，钩子开始**拦截**本地事件，改用 `WM_INPUT`（Raw Input）的相对位移增量驱动对端光标
-- 控制权在对端时，主机用一个**全透明光标 + 盖满屏幕的透明窗口 + `SetCapture`** 把本机指针藏起来（`ShowCursor` 计数作为兜底），
-  返回主机时先恢复指针再 `SendInput` 回边缘；光标计数器与鼠标抓取都由内核随进程/窗口自动清理，异常退出也不会留下隐形指针
-- 长度前缀 JSON 帧协议（`>I` 长度 + UTF-8 JSON），握手校验密钥
+- 控制权在对端时隐藏本机指针：`CreateCursor` 造全透明光标 → `SetSystemCursor` 替换箭头/I 形/缩放等 14 个系统光标
+  （其它进程的窗口画的是同一张位图，所以全局生效）；`ShowCursor` 计数 + 满屏透明窗口 `SetCapture` 作为兜底。
+  换完必须注入一次绝对定位的「原地移动」让系统重画，返回主机时 `SPI_SETCURSORS` 重载用户光标方案。
+  隐藏前写标记文件，启动时发现残留标记会自动还原——进程被强杀也不会留下隐形指针
+- 长度前缀 JSON 帧协议（`>I` 长度 + UTF-8 JSON），握手校验密钥；发送侧合并相邻 rel 帧一次 `sendall`，
+  接收侧把已在 socket 缓冲区的 rel 帧合并成一次 `SendInput`，GIL 切换间隔压到 0.5ms、输入线程提优先级
 
 ## 快速开始
 
@@ -68,7 +71,9 @@ python kvm.py selftest                     :: 环境自检
   "peer_side": "right",      // 主机上副机屏幕在哪个方向：right / left
   "sensitivity": 1.0,        // 鼠标移速倍率，偏慢调大、偏快调小
   "peer_width": 0,           // 副机分辨率（自动获取，通常留 0）
-  "peer_height": 0
+  "peer_height": 0,
+  "hide_local_cursor": true, // 控制副机时隐藏本机指针
+  "match_peer_scale": false  // true=纵轴按副机高度等比缩放；false=横竖都 1:1（更跟手）
 }
 ```
 
@@ -79,9 +84,19 @@ python kvm.py selftest                     :: 环境自检
   "role": "client",
   "server_ip": "192.168.1.100",
   "port": 9999,
-  "secret": "与主机一致"
+  "secret": "与主机一致",
+  "smooth_motion": false     // true=把位移每 4ms 摊一半注入（更平滑，最多 +4ms 延迟）
 }
 ```
+
+### 手感调优怎么看数据
+
+`kvm.log` 每 5 秒一行 `[stat]`：
+
+- `主机原始位移 … 中位间隔 8.0ms（≈125Hz）`：8ms 就是鼠标上报周期，多数办公鼠标只有 125Hz，
+  这是外部光标刷新率的上限——软件再优化也不能快过采样率，换 1000Hz 鼠标（1ms）才谈得上更密
+- `副机收到位移`：副机实际注入帧率；明显低于主机说明卡在网络上
+- `链路：RTT …ms，副机注入 …帧/s`（控制副机时）：RTT 是往返时延，局域网应 < 3ms
 
 ## 安全说明
 

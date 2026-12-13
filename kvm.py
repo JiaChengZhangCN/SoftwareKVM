@@ -21,6 +21,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 
 from protocol import Connection, connect_with_retry
 from win32input import (
@@ -114,6 +115,79 @@ def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
+CURSOR_FLAG = os.path.join(HERE, "cursor_hidden.flag")
+
+
+def heal_cursor_state() -> None:
+    """上次异常退出时系统光标可能还是全透明的，启动时先还原。
+
+    SetSystemCursor 是全局改动：进程被强杀时来不及还原，指针会一直隐形。
+    用一个标记文件在下次启动时补上还原，等于自带自愈。
+    """
+    try:
+        if not os.path.exists(CURSOR_FLAG):
+            return
+        from win32input import restore_system_cursors
+        ok = restore_system_cursors()
+        try:
+            os.remove(CURSOR_FLAG)
+        except OSError:
+            pass
+        log(f"[cursor] 上次未正常恢复光标，已重载系统光标方案（{'OK' if ok else '失败'}）")
+    except Exception as e:
+        log(f"[cursor] 启动恢复光标失败: {e}")
+
+
+class RateStat:
+    """统计位移事件到达速率与间隔分布，用来判断「刷新率」卡在哪一端。
+
+    中位间隔 ≈ 鼠标实际上报周期（8ms ≈ 125Hz，1ms ≈ 1000Hz），
+    p95/最大间隔用来发现卡顿（网络抖动、GIL 抢占）。
+    """
+
+    def __init__(self, name: str, every: float = 5.0):
+        self.name = name
+        self.every = every
+        self.count = 0
+        self.last = None
+        self.max_gap = 0.0
+        self.gaps = deque(maxlen=5000)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def hit(self, n: int = 1) -> None:
+        now = time.perf_counter()
+        with self.lock:
+            if self.last is not None:
+                gap = now - self.last
+                self.gaps.append(gap)
+                if gap > self.max_gap:
+                    self.max_gap = gap
+            self.last = now
+            self.count += n
+
+    def loop(self) -> None:
+        while not self.stop.is_set():
+            self.stop.wait(self.every)
+            with self.lock:
+                count, self.count = self.count, 0
+                gap, self.max_gap = self.max_gap, 0.0
+                gaps = sorted(self.gaps)
+                self.gaps.clear()
+            if not count:
+                continue
+            # 只统计「连续移动」时的间隔：>200ms 视为停顿，不计入分布
+            active = [g for g in gaps if g < 0.2]
+            stutters = sum(1 for g in gaps if 0.02 <= g < 0.2)
+            med = active[len(active) // 2] if active else 0.0
+            p95 = active[int(len(active) * 0.95)] if active else 0.0
+            hz = (1.0 / med) if med > 0 else 0.0
+            log(f"[stat] {self.name}: {count} 帧/{self.every:g}s"
+                f"（{count / self.every:.0f} 帧/s），中位间隔 {med * 1000:.1f}ms"
+                f"（≈{hz:.0f}Hz），p95 {p95 * 1000:.1f}ms，"
+                f"20~200ms 卡顿 {stutters} 次，最大间隔 {gap * 1000:.0f}ms")
+
+
 # ---------------- 按钮映射 ----------------
 WPARAM_TO_BTN = {
     WM_LBUTTONDOWN: "ldown", WM_LBUTTONUP: "lup",
@@ -127,6 +201,59 @@ BTN_TO_FLAGS = {
     "mdown": MOUSEEVENTF_MIDDLEDOWN, "mup": MOUSEEVENTF_MIDDLEUP,
     "xdown": MOUSEEVENTF_XDOWN, "xup": MOUSEEVENTF_XUP,
 }
+
+
+class MotionSmoother(threading.Thread):
+    """把稀疏的位移帧摊成更密的几次注入（可选，config: smooth_motion）。
+
+    多数办公鼠标上报率 125Hz（8ms 一次），对端指针也只能 8ms 动一次。
+    打开后每 4ms 走掉剩余位移的一半（单步上限 40px），观感更顺，
+    代价是最多约 4ms 额外延迟 —— 追求绝对跟手就关掉。
+    """
+
+    TICK = 0.004
+    MAX_STEP = 40
+
+    def __init__(self):
+        super().__init__(daemon=True, name="smooth")
+        self.px = 0.0
+        self.py = 0.0
+        self.lock = threading.Lock()
+        self.ev = threading.Event()
+        self.stop = threading.Event()
+
+    def add(self, dx: int, dy: int) -> None:
+        with self.lock:
+            self.px += dx
+            self.py += dy
+        self.ev.set()
+
+    @classmethod
+    def _step(cls, rem: float) -> int:
+        if abs(rem) < 1:
+            return 0
+        step = rem * 0.5
+        step = max(-cls.MAX_STEP, min(cls.MAX_STEP, step))
+        if abs(step) < 1:
+            step = 1 if rem > 0 else -1
+        return int(round(step))
+
+    def run(self) -> None:
+        while not self.stop.is_set():
+            self.ev.wait(0.05)
+            self.ev.clear()
+            while not self.stop.is_set():
+                with self.lock:
+                    if abs(self.px) < 1 and abs(self.py) < 1:
+                        self.px = self.py = 0.0
+                        break
+                    sx = self._step(self.px)
+                    sy = self._step(self.py)
+                    self.px -= sx
+                    self.py -= sy
+                if sx or sy:
+                    WinInput.move_rel(sx, sy, magic=True)
+                time.sleep(self.TICK)
 
 
 class ClipSync:
@@ -185,6 +312,11 @@ class Server:
         self.conn: Connection | None = None
         self.hooks = None
         self.hide_cursor = cfg.get("hide_local_cursor", True) is not False
+        self.raw_stat = RateStat("主机原始位移")
+        self._frac_sy = 0.0     # 纵向按副机分辨率缩放时的小数余量
+        self.rtt = None         # 往返时延（秒），对端回报后才有效
+        self.peer_hz = None     # 副机最近的注入帧率
+        self.axis_scale = cfg.get("match_peer_scale", False) is True
         self.suppress_raw_until = 0.0
         self._frac_x = 0.0
         self._frac_y = 0.0
@@ -212,7 +344,15 @@ class Server:
             self._send({"t": "hello_ack", "w": self.w, "h": self.h})
             self.last_pong = time.monotonic()
         elif t == "pong":
-            self.last_pong = time.monotonic()
+            now = time.monotonic()
+            self.last_pong = now
+            try:
+                if m.get("ts"):
+                    self.rtt = max(0.0, time.perf_counter() - float(m["ts"]))
+                if m.get("hz") is not None:
+                    self.peer_hz = int(m["hz"])
+            except (TypeError, ValueError):
+                pass
         elif t == "clip":
             self.clip.apply_remote(m.get("text", ""))
 
@@ -250,29 +390,53 @@ class Server:
                 if self.conn and self.conn.alive:
                     cli.close()
                     continue
+                try:
+                    cli.settimeout(None)   # 先转阻塞模式，再交给接收线程
+                except OSError:
+                    pass
                 self.conn = Connection(cli, self._on_msg, self._on_close, log)
                 self.conn.start()
-            cli.settimeout(None)
             log(f"[net] 已接受 {addr[0]}:{addr[1]}")
         s.close()
 
     def _heartbeat(self):
         while not self.stop.is_set():
-            self._send({"t": "ping"})
+            self._send({"t": "ping", "ts": time.perf_counter()})
             if time.monotonic() - self.last_pong > 8.0 and self.active == "peer":
                 log("[net] 心跳超时，释放控制")
                 self.force_local("心跳超时")
             self.stop.wait(2.0)
+
+    def _link_stat(self):
+        """控制对端时打一行链路指标：RTT + 副机实际注入帧率。"""
+        while not self.stop.is_set():
+            self.stop.wait(5.0)
+            c = self.conn
+            if c and c.alive and self.active == "peer":
+                rtt = f"{self.rtt * 1000:.1f}ms" if self.rtt is not None else "未知（副机版本旧）"
+                hz = f"{self.peer_hz} 帧/s" if self.peer_hz is not None else "未知（副机版本旧）"
+                log(f"[stat] 链路：RTT {rtt}，副机注入 {hz}")
 
     # ---------- 跨屏切换 ----------
     def _cursor_hidden(self, hidden: bool) -> None:
         """控制权在对端时把本机光标藏起来，避免它悬在旧屏幕上。"""
         if not self.hide_cursor or self.hooks is None:
             return
+        if hidden:
+            try:
+                with open(CURSOR_FLAG, "w", encoding="utf-8") as f:
+                    f.write(str(os.getpid()))
+            except OSError:
+                pass
         try:
             self.hooks.set_cursor_hidden(hidden)
         except Exception as e:
             log(f"[cursor] 切换本机光标失败: {e}")
+        if not hidden:
+            try:
+                os.remove(CURSOR_FLAG)
+            except OSError:
+                pass
 
     def _yscale(self) -> float:
         return max(0.01, (self.ph - 1) / max(1, self.h - 1)) if self.ph else 1.0
@@ -359,6 +523,7 @@ class Server:
         c = self.conn
         if not (c and c.alive):
             return
+        self.raw_stat.hit()
         fx = dx * self.sens + self._frac_x
         fy = dy * self.sens + self._frac_y
         dx = int(fx)
@@ -396,8 +561,16 @@ class Server:
             self.vx = min(self.vx, self.w + max(0, self.pw - 1))
         else:
             self.vx = max(self.vx, -max(0, self.pw - 1))
-        scaled_dy = int(round(dy * self._yscale()))
-        c.send({"t": "rel", "dx": dx, "dy": scaled_dy})
+        # 纵向缩放：默认 1:1（和横向一致、跟手且各向同性）；
+        # 需要「整块高度对整块高度」的等比映射时把 match_peer_scale 打开
+        if self.axis_scale:
+            fy = dy * self._yscale() + self._frac_sy
+            scaled_dy = int(fy)
+            self._frac_sy = fy - scaled_dy
+        else:
+            scaled_dy = dy
+        if dx or scaled_dy:
+            c.send({"t": "rel", "dx": dx, "dy": scaled_dy})
 
     # ---------- 启动 ----------
     def run(self):
@@ -411,6 +584,8 @@ class Server:
         threading.Thread(target=self.clip.loop, daemon=True, name="clip").start()
         threading.Thread(target=self._listen, daemon=True, name="listen").start()
         threading.Thread(target=self._heartbeat, daemon=True, name="hb").start()
+        threading.Thread(target=self.raw_stat.loop, daemon=True, name="stat").start()
+        threading.Thread(target=self._link_stat, daemon=True, name="linkstat").start()
         log(f"服务端就绪：本机 {self.w}x{self.h}，对端位于{self.side}侧")
         log("紧急解锁：Ctrl + Alt + Shift + End ；Ctrl+C 退出")
         try:
@@ -421,6 +596,7 @@ class Server:
         finally:
             self.stop.set()
             hooks.stop()
+            self.raw_stat.stop.set()
             if self.conn:
                 self.conn.close()
             self.clip.stop.set()
@@ -437,6 +613,10 @@ class Client:
         self.w, self.h = WinInput.screen_size()
         self.conn: Connection | None = None
         self.stop = threading.Event()
+        self.rel_stat = RateStat("副机收到位移")
+        self._rel_n = 0
+        self._rel_t0 = time.perf_counter()
+        self.smooth = None
         self.clip = ClipSync(lambda o: bool(self.conn and self.conn.send(o)), log)
 
     def _on_msg(self, m: dict):
@@ -444,7 +624,13 @@ class Client:
         if t == "hello_ack":
             log(f"[net] 已握手，服务端屏幕 {m.get('w')}x{m.get('h')}")
         elif t == "rel":
-            WinInput.move_rel(int(m.get("dx", 0)), int(m.get("dy", 0)), magic=True)
+            self.rel_stat.hit()
+            self._rel_n += 1
+            dx, dy = int(m.get("dx", 0)), int(m.get("dy", 0))
+            if self.smooth is not None:
+                self.smooth.add(dx, dy)
+            else:
+                WinInput.move_rel(dx, dy, magic=True)
         elif t == "abs":
             x = clamp(int(m.get("x", 0)), 0, max(0, self.w - 1))
             y = clamp(int(m.get("y", 0)), 0, max(0, self.h - 1))
@@ -464,7 +650,12 @@ class Client:
             self.clip.apply_remote(m.get("text", ""))
         elif t == "ping":
             if self.conn:
-                self.conn.send({"t": "pong"})
+                now = time.perf_counter()
+                elapsed = now - self._rel_t0
+                hz = int(self._rel_n / elapsed) if elapsed > 0.05 else 0
+                self._rel_n = 0
+                self._rel_t0 = now
+                self.conn.send({"t": "pong", "ts": m.get("ts"), "hz": hz})
         elif t == "focus":
             pass  # 预留：可在此时隐藏本机光标/显示提示
         elif t == "unfocus":
@@ -476,6 +667,11 @@ class Client:
 
     def run(self):
         threading.Thread(target=self.clip.loop, daemon=True, name="clip").start()
+        threading.Thread(target=self.rel_stat.loop, daemon=True, name="stat").start()
+        if self.cfg.get("smooth_motion", False) is True:
+            self.smooth = MotionSmoother()
+            self.smooth.start()
+            log("[smooth] 位移插值已开启（每 4ms 摊一半），如觉得不跟手可在配置里关掉")
         log(f"客户端就绪：本机 {self.w}x{self.h}，连接 {self.host}:{self.port}")
         log("Ctrl+C 退出")
         while not self.stop.is_set():
@@ -493,6 +689,9 @@ class Client:
                 self.stop.wait(1.0)
         self.stop.set()
         self.clip.stop.set()
+        self.rel_stat.stop.set()
+        if self.smooth is not None:
+            self.smooth.stop.set()
         log("客户端已退出")
 
 
@@ -573,11 +772,12 @@ TEMPLATES = {
         "role": "server", "port": 9999, "secret": "",
         "peer_side": "right", "sensitivity": 1.0,
         "peer_width": 0, "peer_height": 0,
-        "hide_local_cursor": True,
+        "hide_local_cursor": True, "match_peer_scale": False,
     },
     "client": {
         "role": "client", "server_ip": "192.168.1.100",
         "port": 9999, "secret": "",
+        "smooth_motion": False,
     },
 }
 
@@ -661,6 +861,13 @@ def main():
     relaunch = "--relaunch" in raw
     argv = [a for a in raw if not a.startswith("--")]
     cmd = argv[0].lower() if argv else ""
+
+    # 输入链路对调度延迟敏感：把 GIL 切换间隔从 5ms 压到 0.5ms
+    try:
+        sys.setswitchinterval(0.0005)
+    except Exception:
+        pass
+    heal_cursor_state()
 
     if cmd == "selftest":
         _attach_console()
