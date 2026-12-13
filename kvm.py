@@ -536,12 +536,12 @@ LEGACY_DEFAULT_SECRET = "wb-kvm-2026"
 
 TEMPLATES = {
     "server": {
-        "role": "server", "mode": "server", "port": 9999, "secret": "",
+        "role": "server", "port": 9999, "secret": "",
         "peer_side": "right", "sensitivity": 1.0,
         "peer_width": 0, "peer_height": 0,
     },
     "client": {
-        "role": "client", "mode": "client", "server_ip": "192.168.1.100",
+        "role": "client", "server_ip": "192.168.1.100",
         "port": 9999, "secret": "",
     },
 }
