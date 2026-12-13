@@ -13,6 +13,7 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import time
 import unittest
 
@@ -136,6 +137,54 @@ class TestProtocol(unittest.TestCase):
         self.assertEqual(xs, sorted(xs))
         self.assertEqual(xs[0], 8)          # 第 4 个像素就进入对端，映射为 0 起点
         self.assertTrue(all(0 <= m["x"] < 1600 and 0 <= m["y"] < 900 for m in sent))
+
+
+class TestEndToEnd(unittest.TestCase):
+    """主机发帧 → Connection 收发线程 → 副机路由 → SendInput，一条链走完。
+
+    不装钩子、不绑端口，用 socketpair 代替网络，避免测试干扰正在运行的实例。
+    """
+
+    def test_server_frames_reach_client(self):
+        a, b = socket.socketpair()
+        conn = proto.Connection(a, lambda m: False, None, lambda *x: None)
+        srv = make_server(peer_side="right", peer_width=1600, peer_height=900)
+        srv.conn = conn
+        srv.active = "peer"
+        srv.peer_proto = 2
+        srv.pw, srv.ph = 1600, 900
+        srv.vx, srv.vy = srv.w + 5, 300
+        conn.start()
+
+        moves = []
+        real = WinInput.move_to
+        WinInput.move_to = staticmethod(lambda x, y: moves.append((x, y)))
+        done = threading.Event()
+        seen = []
+
+        cli = Client({"role": "client", "server_ip": "127.0.0.1", "port": 9999})
+        cli.pacer = None
+
+        def on_msg(m):
+            cli._on_msg(m)
+            seen.append(m.get("x"))
+            if len(seen) >= 20:
+                done.set()
+
+        threading.Thread(target=proto.decode_stream, args=(b, on_msg),
+                         daemon=True).start()
+        try:
+            for _ in range(20):
+                srv.on_raw(3, 0)
+            self.assertTrue(done.wait(3.0), f"只收到 {len(seen)} 帧")
+            self.assertEqual(moves[-1], (65, 300))    # 起点 5 + 20×3
+        finally:
+            conn.close()
+            WinInput.move_to = real
+            try:
+                b.close()
+            except OSError:
+                pass
 
 
 class TestPacer(unittest.TestCase):
