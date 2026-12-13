@@ -23,6 +23,7 @@ import threading
 import time
 from collections import deque
 
+from predict import MotionPredict
 from protocol import Connection, connect_with_retry
 from win32input import (
     INPUT, LLKHF_EXTENDED, LLKHF_UP, MAGIC, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
@@ -230,7 +231,8 @@ class MotionPacer(threading.Thread):
 
     TICK = 0.002
 
-    def __init__(self, log_fn=log, delay_ms: float | None = None):
+    def __init__(self, log_fn=log, delay_ms: float | None = None,
+                 predict: object = "auto"):
         super().__init__(daemon=True, name="pacer")
         self.log = log_fn
         self.fixed_delay = None if delay_ms is None else max(0.0, float(delay_ms) / 1000.0)
@@ -258,6 +260,37 @@ class MotionPacer(threading.Thread):
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.stop = threading.Event()
+        # 预测补偿：把「缓冲延迟造成的一帧滞后」用速度外推补回来。
+        # 传 "auto" 用默认参数；传数字=补偿毫秒数（同时开启）；传 False/0 关闭。
+        self.predict = self._make_predict(predict)
+        self.n_off = 0                # 有补偿量的 tick 数（占比即「预测量」）
+        self.sum_off = 0.0            # |补偿| 累计，用来报平均补偿像素
+        self.off_active = False
+        try:
+            self.scr = WinInput.screen_size()
+        except Exception:
+            self.scr = None
+
+    @staticmethod
+    def _make_predict(spec) -> MotionPredict | None:
+        if spec is None or spec is False:
+            return None
+        if isinstance(spec, str):
+            s = spec.strip().lower()
+            if s in ("false", "off", "no", "0", "none"):
+                return None
+            if s in ("auto", "true", "yes", "on", ""):
+                return MotionPredict(horizon=0.0)   # 0=跟随播放延迟动态补偿
+            try:
+                ms = float(s)
+            except ValueError:
+                return MotionPredict(horizon=0.0)
+            if ms <= 0:
+                return None
+            return MotionPredict(horizon=ms / 1000.0)
+        if isinstance(spec, (int, float)):
+            return MotionPredict(horizon=float(spec) / 1000.0) if spec > 0 else None
+        return MotionPredict(horizon=0.0)
 
     # ---------- 输入 ----------
     def push(self, x: float, y: float, ts: float | None = None) -> None:
@@ -313,10 +346,20 @@ class MotionPacer(threading.Thread):
                 for _ in range(drop):
                     self.cur_t, self.cur_x, self.cur_y = self.q.popleft()
                 self.n_late += drop
+                # 跳过的位移会让速度估计失真（观测出现跳变），重置更安全
+                if self.predict is not None:
+                    self.predict.reset()
             if len(self.q) > self.max_depth:
                 self.max_depth = len(self.q)
             self.n_in += 1
             self.last_arrival = now
+            if self.predict is not None:
+                # 用「源时间戳」推进模型：速度靠主机采样时刻算，
+                # 网络到达抖动不会污染估计（那是我们正要对抗的东西）。
+                try:
+                    self.predict.feed(float(x), float(y), ts, now)
+                except Exception:
+                    pass
         self.wake.set()
 
     def push_rel(self, dx: int, dy: int, ts: float | None = None) -> None:
@@ -334,6 +377,9 @@ class MotionPacer(threading.Thread):
         """立刻定位（跨屏进入、切换屏幕）：清空队列，不做插值。"""
         with self.lock:
             self.q.clear()
+            if self.predict is not None:
+                self.predict.reset()     # 跳变不是运动，别让速度估计跟着飞
+            self.off_active = False
             if x is None or y is None:
                 x, y = WinInput.cursor_pos()
             WinInput.move_to(x, y)
@@ -346,6 +392,9 @@ class MotionPacer(threading.Thread):
     def flush(self) -> None:
         """点击/滚轮前把队列收干，避免「点击落点比指针早」的错位。"""
         with self.lock:
+            self.off_active = False
+            if self.predict is not None:
+                self.predict.reset()     # 点击要落在真实目标上，不留预测超前量
             if not self.q:
                 return
             _, x, y = self.q[-1]
@@ -357,6 +406,22 @@ class MotionPacer(threading.Thread):
                 self.n_inject += 1
             self.cur_x, self.cur_y = x, y
             self.cur_t = time.perf_counter()
+
+    def _settle(self) -> None:
+        """把带预测超前量的指针精确收回最后的目标位置。
+
+        队列播空说明这段运动结束了：预测补偿的「提前量」此时就是误差，
+        必须归零，否则手停下后指针会停在目标前面几个像素。
+        """
+        with self.lock:
+            if not self.off_active:
+                return
+            self.off_active = False
+            ix, iy = int(round(self.cur_x)), int(round(self.cur_y))
+            if self.emitted != (ix, iy):
+                WinInput.move_to(ix, iy)
+                self.emitted = (ix, iy)
+                self.n_inject += 1
 
     # ---------- 播放 ----------
     def _play(self) -> None:
@@ -389,6 +454,22 @@ class MotionPacer(threading.Thread):
                 y = self.cur_y + (y1 - self.cur_y) * r
             else:
                 x, y = self.cur_x, self.cur_y
+            # 预测补偿：缓冲 delay 意味着「现在播的是 delay 之前的位置」，
+            # 用卡尔曼估的速度把它往前推，视觉上追平主机当前指针。
+            ox = oy = 0.0
+            if self.predict is not None:
+                ox, oy = self.predict.offset(self.delay + 0.0015)
+            if ox or oy:
+                x += ox
+                y += oy
+                if self.scr:                 # 别把指针推到屏幕外（会被系统夹住后抖）
+                    x = clamp(x, 0.0, self.scr[0] - 1.0)
+                    y = clamp(y, 0.0, self.scr[1] - 1.0)
+                self.off_active = True
+                self.n_off += 1
+                self.sum_off += abs(ox) + abs(oy)
+            else:
+                self.off_active = False
             ix, iy = int(round(x)), int(round(y))
             if self.emitted != (ix, iy):
                 WinInput.move_to(ix, iy)
@@ -415,6 +496,9 @@ class MotionPacer(threading.Thread):
                         timer.wait(self.TICK)
                         next_t = time.perf_counter()
                         continue
+                    # 运动真的结束了：把预测超前量收回最后的目标位置。
+                    # （主循环在队列空时不调 _play，所以必须在这里收。）
+                    self._settle()
                     self.wake.clear()
                     if not self.q:          # 防「清标志」与「入队」交错漏帧
                         self.wake.wait(0.2)
@@ -437,9 +521,12 @@ class MotionPacer(threading.Thread):
         with self.lock:
             n_in, n_inject, n_late = self.n_in, self.n_inject, self.n_late
             n_tick, n_starve, depth = self.n_tick, self.n_starve, self.max_depth
+            n_off, sum_off = self.n_off, self.sum_off
             self.n_in = self.n_inject = self.n_late = 0
             self.n_tick = self.n_starve = 0
             self.max_depth = 0
+            self.n_off = 0
+            self.sum_off = 0.0
             starve = (n_starve / n_tick) if n_tick else 0.0
             # 缓冲厚度自寻优（AIMD，避免来回震荡）：
             # 老是播到「没帧可播」就 +3ms，一直不饿就 -1ms。
@@ -453,10 +540,14 @@ class MotionPacer(threading.Thread):
             delay, base = self.delay, self.base
         if not n_in:
             return ""
-        return (f"[pace] 收到 {n_in} 帧，注入 {n_inject} 次（{n_inject / every:.0f} 次/s），"
+        line = (f"[pace] 收到 {n_in} 帧，注入 {n_inject} 次（{n_inject / every:.0f} 次/s），"
                 f"缓冲 {depth} 帧 / 播放延迟 {delay * 1000:.1f}ms"
                 f"（单帧 {base * 1000:.1f}ms），饥饿 {starve * 100:.1f}%，"
                 f"迟到 {n_late * 100.0 / n_in:.0f}%")
+        if n_off:
+            line += (f"；预测补偿 {n_off * 100.0 / n_tick:.0f}% 的节拍，"
+                     f"平均 {sum_off / n_off:.1f}px" if n_tick else "")
+        return line
 
 
 class ClipSync:
@@ -913,11 +1004,18 @@ class Client:
         delay = None
         if isinstance(mode, (int, float)) and not isinstance(mode, bool):
             delay = float(mode)          # 固定播放延迟（毫秒）
-        p = MotionPacer(log, delay)
+        p = MotionPacer(log, delay, self.cfg.get("motion_predict", "auto"))
         p.start()
         how = f"固定 {delay:g}ms" if delay is not None else "自适应延迟"
+        pred = p.predict
+        if pred is not None:
+            ph = (pred.horizon * 1000.0) if pred.horizon > 0 else 0.0
+            pdesc = f"开（补偿 {ph:g}ms 滞后，增益 {pred.gain:g}）" if ph else "开（随时间自适应）"
+        else:
+            pdesc = "关"
         log(f"[pace] 位移播放已开启（{how}）：到达抖动会被队列吸收，"
             f"副机指针按主机真实节奏匀速走；觉得不跟手把 motion_pacing 设为 false")
+        log(f"[predict] 轨迹预测 {pdesc}；觉得「发飘/过冲」把 motion_predict 设为 false")
         return p
 
     def _pace_stat(self):
@@ -1043,6 +1141,9 @@ TEMPLATES = {
         "port": 9999, "secret": "",
         # "auto"=自适应播放延迟（默认，最顺）/ 数字=固定毫秒 / false=逐帧直通（延迟最低）
         "motion_pacing": "auto",
+        # 轨迹预测：用卡尔曼把「缓冲造成的一帧滞后」用速度外推补回来。
+        # "auto"=跟着播放延迟走（默认）/ 数字=固定补偿毫秒 / false=关（最保守）
+        "motion_predict": "auto",
     },
 }
 
