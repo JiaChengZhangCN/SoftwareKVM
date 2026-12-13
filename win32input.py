@@ -176,6 +176,10 @@ class CURSORINFO(ctypes.Structure):
                 ("hCursor", ctypes.c_void_p), ("ptScreenPos", POINT)]
 
 
+class LASTINPUTINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wintypes.UINT), ("dwTime", wintypes.DWORD)]
+
+
 class MSG(ctypes.Structure):
     _fields_ = [("hwnd", wintypes.HWND), ("message", wintypes.UINT),
                 ("wParam", wintypes.WPARAM), ("lParam", wintypes.LPARAM),
@@ -241,6 +245,8 @@ user32.ShowCursor.argtypes = [ctypes.c_int]
 user32.ShowCursor.restype = ctypes.c_int
 user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
 user32.GetCursorInfo.restype = wintypes.BOOL
+user32.GetLastInputInfo.argtypes = [ctypes.POINTER(LASTINPUTINFO)]
+user32.GetLastInputInfo.restype = wintypes.BOOL
 user32.CreateCursor.argtypes = [wintypes.HINSTANCE, ctypes.c_int, ctypes.c_int,
                                 ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p]
 user32.CreateCursor.restype = ctypes.c_void_p
@@ -319,6 +325,20 @@ def cursor_showing() -> bool | None:
     if not user32.GetCursorInfo(ctypes.byref(ci)):
         return None
     return bool(ci.flags & CURSOR_SHOWING)
+
+
+def last_input_tick() -> int:
+    """最近一次「物理」输入的系统 tick。
+
+    SendInput / SetCursorPos 这类程序注入不会刷新它（否则副机自己播放位移就把
+    判定糊掉了），所以「tick 变了」等价于「有人真的在动这台机器」——
+    副机藏起指针后用它兜底：用户一旦碰本地鼠标/键盘，立刻把指针放回来。
+    """
+    li = LASTINPUTINFO()
+    li.cbSize = ctypes.sizeof(LASTINPUTINFO)
+    if not user32.GetLastInputInfo(ctypes.byref(li)):
+        return 0
+    return int(li.dwTime)
 
 
 def boost_thread_priority(level: int = THREAD_PRIORITY_ABOVE_NORMAL) -> None:
@@ -596,10 +616,11 @@ class HookEngine(threading.Thread):
       on_raw(dx, dy) : 相对位移
     """
 
-    def __init__(self, on_mouse, on_key, on_raw, log=None):
+    def __init__(self, on_mouse, on_key, on_raw, log=None, install_hooks: bool = True):
         super().__init__(daemon=True, name="HookEngine")
         self.on_mouse, self.on_key, self.on_raw = on_mouse, on_key, on_raw
         self.log = log or (lambda *_a: None)
+        self.install_hooks = install_hooks
         self.hwnd = None
         self.hmouse = None
         self.hkeyboard = None
@@ -642,9 +663,13 @@ class HookEngine(threading.Thread):
         ok = user32.RegisterRawInputDevices(ctypes.byref(rid), 1, ctypes.sizeof(RAWINPUTDEVICE))
         self.log(f"[hook] Raw Input 注册: {'OK' if ok else '失败'}")
 
-        self.hmouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, hinst, 0)
-        self.hkeyboard = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._key_proc, hinst, 0)
-        self.log(f"[hook] 钩子安装: mouse={bool(self.hmouse)} keyboard={bool(self.hkeyboard)}")
+        if self.install_hooks:
+            self.hmouse = user32.SetWindowsHookExW(WH_MOUSE_LL, self._mouse_proc, hinst, 0)
+            self.hkeyboard = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._key_proc, hinst, 0)
+            self.log(f"[hook] 钩子安装: mouse={bool(self.hmouse)} keyboard={bool(self.hkeyboard)}")
+        else:
+            self.hmouse = self.hkeyboard = None
+            self.log("[hook] 只注册 Raw Input（只要物理输入，不拦截任何事件）")
         self._ready.set()
 
         msg = MSG()
@@ -722,10 +747,12 @@ class HookEngine(threading.Thread):
         """换完光标位图后必须让系统重画一次，否则指针形状不会更新。
 
         注入一个绝对定位的「原地移动」（带 MAGIC，钩子放行、Raw Input 忽略），
-        系统处理这次鼠标输入时会重新取光标形状。
+        系统处理这次鼠标输入时会重新取光标形状。位置没变时系统有时会跳过重画，
+        所以先挪 1px 再挪回来。
         """
         try:
             x, y = WinInput.cursor_pos()
+            WinInput.warp_cursor(x + 1, y, magic=True)
             WinInput.warp_cursor(x, y, magic=True)
         except Exception:
             pass
@@ -763,6 +790,8 @@ class HookEngine(threading.Thread):
 
     def wait_ready(self, timeout: float = 3.0) -> bool:
         self._ready.wait(timeout)
+        if not self.install_hooks:
+            return bool(self.hwnd)      # 无钩子模式只看消息窗口是否建好
         return bool(self.hmouse and self.hkeyboard)
 
     def stop(self) -> None:

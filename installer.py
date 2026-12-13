@@ -25,7 +25,7 @@ from ctypes import wintypes
 
 APP_NAME = "软件KVM"
 APP_ID = "SoftwareKVM"
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 # 不再内置固定默认密钥：公开仓库里的固定密钥等于没有密钥。
 # 留空时安装器随机生成 16 位十六进制密钥，并在安装结果里显示给用户。
 SECRET_DEFAULT = ""

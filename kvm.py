@@ -940,6 +940,14 @@ class Client:
         self.pacer: MotionPacer | None = None
         self.server_proto = 1
         self._unknown_btns: set[str] = set()
+        # 不被控制时隐藏本机光标（副机没有自己的键鼠时，留个假指针只会干扰视线）
+        self.hide_cursor = cfg.get("hide_cursor_when_idle", True) is not False
+        self._cursor_hidden = False
+        self._hide_at = 0.0
+        self._hidden_since = 0.0
+        self._local_act = 0.0
+        self._recent_dv = deque(maxlen=128)
+        self.watcher = None
         self.clip = ClipSync(lambda o: bool(self.conn and self.conn.send(o)), log)
 
     def _on_msg(self, m: dict):
@@ -1002,8 +1010,11 @@ class Client:
         elif t == "focus":
             # 每次接管前先清掉上次可能残留的按住状态（Ctrl/Shift/鼠标键）
             self._release_stuck()
+            self._cancel_hide()
+            self._own_cursor(False)
         elif t == "unfocus":
             self._release_stuck()
+            self._schedule_hide()
 
     # 可能被「按住后跨屏」卡住的修饰键（用左右分开的虚拟键，避免通用 VK 状态异常）
     _STICKY_VKS = (0xA2, 0xA3, 0xA0, 0xA1, 0xA4, 0xA5, 0x5B, 0x5C)
@@ -1035,6 +1046,86 @@ class Client:
     def _on_close(self):
         log("[net] 与服务端断开，重连中…")
         self.conn = None
+        self._cancel_hide()
+        self._own_cursor(False)
+
+    # ---------- 副机本机光标：不被控制时就藏起来 ----------
+    # 主机推回自己屏幕后，副机屏幕上会留一个不再被任何人控制的指针（和主机那边
+    # 「鼠标悬停在屏幕边」是一模一样的问题，只是发生在另一端）。这里在「失去控制权」
+    # 之后把副机指针也藏掉，等再次接管/检测到本机真人操作时立刻放回来。
+    def _schedule_hide(self):
+        if not self.hide_cursor:
+            return
+        self._hide_at = time.perf_counter() + 0.20   # 防抖：在边缘来回蹭不要反复闪
+
+    def _cancel_hide(self):
+        self._hide_at = 0.0
+
+    def _own_cursor(self, hidden: bool):
+        if not self.hide_cursor or hidden == self._cursor_hidden:
+            return
+        import win32input as _w
+        try:
+            if hidden:
+                try:
+                    with open(CURSOR_FLAG, "w", encoding="utf-8") as f:
+                        f.write(str(os.getpid()))
+                except OSError:
+                    pass
+                n = _w.hide_system_cursors()
+                msg = f"副机光标已隐藏（透明系统光标 {n} 个）"
+            else:
+                try:
+                    os.remove(CURSOR_FLAG)
+                except OSError:
+                    pass
+                ok = _w.restore_system_cursors()
+                msg = f"副机光标已恢复（重载方案={'OK' if ok else '失败'}）"
+            # 换完位图必须让系统重画一次。单纯「原地 warp」有时不会刷新（位置没变，
+            # 系统认为无事可做），先挪 1px 再挪回来，保证新位图真的落到屏幕上。
+            x, y = WinInput.cursor_pos()
+            WinInput.warp_cursor(x + 1, y, magic=True)
+            WinInput.warp_cursor(x, y, magic=True)
+            self._cursor_hidden = hidden
+            if hidden:
+                self._hidden_since = time.perf_counter()
+            log(f"[cursor] {msg}")
+        except Exception as e:
+            log(f"[cursor] 副机光标切换异常: {e}")
+
+    def _cursor_watchdog(self):
+        """执行延迟隐藏；并在「本机真人动了鼠标」时立刻把指针放回来。
+
+        用 Raw Input（只报物理设备，注入的 SendInput / SetCursorPos 不会出现）
+        判断真人操作，比 GetLastInputInfo 可靠——后者在本机实测恒等于 GetTickCount，
+        根本分不出「有人动」和「没人动」。
+        """
+        while not self.stop.is_set():
+            self.stop.wait(0.05)
+            now = time.perf_counter()
+            if self._hide_at and now >= self._hide_at:
+                self._hide_at = 0.0
+                self._own_cursor(True)
+            if self._cursor_hidden and self._local_act > self._hidden_since:
+                # 藏起来之后又收到物理位移 → 真人碰了这台机器，把指针放回来
+                self._local_act = 0.0
+                log("[cursor] 检测到副机本机鼠标活动，恢复光标")
+                self._own_cursor(False)
+
+    def _on_local_input(self, dx: int, dy: int):
+        """Raw Input 只报物理设备：这里判「真人在动副机自己的鼠标/触摸板」。
+
+        高 DPI 鼠标静止时也可能偶尔报 ±1px 抖动，所以不拿单次事件当准，
+        要求 250ms 内累计位移 >= 3px 才算真人操作，否则藏起来的光标会被抖回来。
+        """
+        if not (dx or dy):
+            return
+        now = time.perf_counter()
+        self._recent_dv.append((now, abs(dx) + abs(dy)))
+        while self._recent_dv and now - self._recent_dv[0][0] > 0.25:
+            self._recent_dv.popleft()
+        if sum(d for _, d in self._recent_dv) >= 3:
+            self._local_act = now
 
     def _count_motion(self):
         self.rel_stat.hit()
@@ -1080,6 +1171,15 @@ class Client:
         self.pacer = self._make_pacer()
         if self.pacer is not None:
             threading.Thread(target=self._pace_stat, daemon=True, name="pacestat").start()
+        if self.hide_cursor:
+            # 只注册 Raw Input（不装钩子）：拿物理位移判断「真人是否在动这台机器」
+            self.watcher = HookEngine(lambda *a: False, lambda *a: False,
+                                      self._on_local_input, log, install_hooks=False)
+            self.watcher.start()
+            self.watcher.wait_ready(2)
+            threading.Thread(target=self._cursor_watchdog, daemon=True,
+                             name="cursorwd").start()
+            log("[cursor] 副机不被控制时隐藏本机指针；本机鼠标一动立即恢复")
         log(f"客户端就绪：本机 {self.w}x{self.h}，连接 {self.host}:{self.port}")
         log("Ctrl+C 退出")
         while not self.stop.is_set():
@@ -1096,6 +1196,10 @@ class Client:
                 log(f"[net] 异常: {e}")
                 self.stop.wait(1.0)
         self.stop.set()
+        self._cancel_hide()
+        self._own_cursor(False)
+        if self.watcher is not None:
+            self.watcher.stop()
         self.clip.stop.set()
         self.rel_stat.stop.set()
         if self.pacer is not None:
@@ -1365,6 +1469,8 @@ TEMPLATES = {
         # 轨迹预测：用卡尔曼把「缓冲造成的一帧滞后」用速度外推补回来。
         # "auto"=跟着播放延迟走（默认）/ 数字=固定补偿毫秒 / false=关（最保守）
         "motion_predict": "auto",
+        # 不被主机控制时隐藏副机本机指针（副机自己接了鼠标/触摸板要单独用时设 false）
+        "hide_cursor_when_idle": True,
     },
 }
 
