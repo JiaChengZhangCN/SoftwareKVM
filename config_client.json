@@ -1,6 +1,6 @@
 {
-  "mode": "client",
-  "server_ip": "192.168.1.100",
+  "role": "client",
   "port": 9999,
-  "secret": ""
+  "secret": "",
+  "server_ip": "192.168.1.100"
 }

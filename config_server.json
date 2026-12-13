@@ -1,5 +1,5 @@
 {
-  "mode": "server",
+  "role": "server",
   "port": 9999,
   "secret": "",
   "peer_side": "right",
