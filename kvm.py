@@ -119,6 +119,8 @@ def clamp(v, lo, hi):
 # 协议版本：2 起主机发「绝对坐标 + 时间戳」的 mov 帧，副机按时间插值播放。
 # 没有 proto 字段的老客户端只认 rel（相对位移），主机自动降级。
 PROTO = 2
+# 播放队列的硬上限：正常情况下缓冲只有 1~3 帧，触到上限说明排期跑偏了
+MAX_QUEUE = 12
 
 
 CURSOR_FLAG = os.path.join(HERE, "cursor_hidden.flag")
@@ -292,12 +294,25 @@ class MotionPacer(threading.Thread):
                     self.anchor_wall += (now + 0.0015) - t_play
                     t_play = now + 0.0015
             else:
+                # 老主机（协议 v1）不带时间戳：用到达间隔估单帧周期，
+                # 否则鼠标上报率不是 125Hz 时排期会跑偏、队列一直涨。
+                if self.last_arrival:
+                    d = now - self.last_arrival
+                    if 0.0003 < d < 0.06:
+                        # 收敛要快：初值 8ms 若遇上 1000Hz 鼠标，队列会先涨到上限丢位移
+                        self.base += (clamp(d, 0.0008, 0.02) - self.base) * 0.25
                 t_play = (self.q[-1][0] + self.base) if self.q else (now + self.delay)
                 if not self.q:
                     self.cur_t = now
+                    self.play_t = now      # 这一段刚开始，播放时钟对齐墙钟
                 if t_play < now:
                     t_play = now
             self.q.append((t_play, float(x), float(y)))
+            if len(self.q) > MAX_QUEUE:      # 兜底：任何情况下都不让延迟无限增长
+                drop = len(self.q) - MAX_QUEUE
+                for _ in range(drop):
+                    self.cur_t, self.cur_x, self.cur_y = self.q.popleft()
+                self.n_late += drop
             if len(self.q) > self.max_depth:
                 self.max_depth = len(self.q)
             self.n_in += 1
