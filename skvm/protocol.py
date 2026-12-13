@@ -198,7 +198,7 @@ class Connection:
         return True
 
     def _recv_loop(self) -> None:
-        from win32input import boost_thread_priority
+        from .win32input import boost_thread_priority
         boost_thread_priority()
         try:
             decode_stream(self.sock, self.on_msg, coalesce_rel=True)
@@ -206,7 +206,7 @@ class Connection:
             self.close()
 
     def _send_loop(self) -> None:
-        from win32input import boost_thread_priority
+        from .win32input import boost_thread_priority
         boost_thread_priority()
         while self.alive:
             batch = self.out.take()

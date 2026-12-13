@@ -224,15 +224,38 @@ build.bat
 
 ## 目录结构
 
+按职责分层，只允许上层依赖下层（`skvm/__init__.py` 里有完整说明）。
+
 ```
-kvm.py          主程序：服务端跨屏路由 / 客户端注入 / 托盘启动 / 自测
-tray.py         托盘宿主：Shell_NotifyIconW、菜单、单实例、设置唤起与重启
-win32input.py   Win32 底层：低层钩子、Raw Input、SendInput、剪贴板、光标
-protocol.py     网络协议：长度前缀帧、发送队列、接收线程、自动重连
+kvm.py          入口：命令行分发与向后兼容导出（真正的实现在 skvm/）
+skvm/
+  cli.py          进程级初始化 + server/client/selftest 等命令分发
+  server.py       主机：跨屏漫游、坐标映射、输入转发、防火墙提示
+  client.py       副机：消息路由、SendInput 注入、空闲隐藏本机指针
+  pacer.py        MotionPacer：按主机采样时间插值播放，吸收网络抖动
+  predict.py      卡尔曼预测：补偿缓冲造成的一帧滞后
+  clipboard.py    剪贴板文本同步（回环抑制）
+  cursor.py       系统光标隐藏/恢复 + 崩溃后自愈
+  buttons.py      鼠标按钮映射（含侧键 XBUTTON1/2）
+  stats.py        帧率与间隔分布统计
+  config.py       配置模板、随机密钥生成与加载
+  diagnostics.py  selftest / cursortest / buttontest
+  tray.py         托盘宿主：Shell_NotifyIconW、菜单、单实例、设置唤起与重启
+  win32input.py   Win32 底层：低层钩子、Raw Input、SendInput、剪贴板、光标
+  protocol.py     网络协议：长度前缀帧、发送队列、接收线程、自动重连
+  paths.py / logutil.py / constants.py / util.py   基础层
 installer.py    安装器：解包安装、配置、快捷方式、自启、防火墙、卸载
 wizard.ps1      PowerShell WinForms 安装/设置向导（含预填与重配置模式）
 make_icon.py    生成多尺寸 icon.ico
 build.bat       一键构建
+```
+
+改代码前后各跑一次，能挡住绝大多数低级错误：
+
+```bat
+python -m pyflakes skvm\*.py kvm.py       :: 静态检查（未定义名/无用导入）
+python -m unittest discover -s tests -v   :: 单元测试：按钮路由/协议/播放器/配置
+python kvm.py selftest                     :: 环境自检（钩子、注入、剪贴板、光标）
 ```
 
 ## 已知限制

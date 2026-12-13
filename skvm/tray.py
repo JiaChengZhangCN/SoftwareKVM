@@ -20,7 +20,7 @@ import time
 import winreg
 from ctypes import wintypes
 
-from win32input import POINT, WNDCLASSW, WNDPROC
+from .win32input import POINT, WNDCLASSW, WNDPROC
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)

@@ -1,0 +1,352 @@
+# -*- coding: utf-8 -*-
+"""Server：持有物理鼠标键盘的一端，负责跨屏漫游与输入转发。"""
+from __future__ import annotations
+
+import ctypes
+import socket
+import subprocess
+import threading
+import time
+
+from .buttons import WPARAM_TO_BTN
+from .clipboard import ClipSync
+from .constants import PROTO
+from .cursor import clear_hidden, mark_hidden
+from .logutil import log
+from .protocol import Connection
+from .stats import RateStat
+from .util import clamp
+from .win32input import (
+    LLKHF_EXTENDED, LLKHF_UP, MAGIC, VK_CONTROL, VK_END, VK_MENU, VK_SHIFT,
+    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    HookEngine, WinInput, XBUTTON1, XBUTTON2,
+)
+
+
+def firewall_hint() -> str | None:
+    """入站规则缺失时返回提示。netsh show 不需要管理员权限，可安全探测。"""
+    try:
+        r = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=SoftwareKVM-In"],
+            capture_output=True, timeout=5, creationflags=0x08000000,
+        )
+    except Exception as e:
+        log(f"[net] 防火墙规则探测失败: {e}")
+        return None
+    if r.returncode == 0:
+        return None
+    return ("[警告] 未检测到防火墙入站规则 SoftwareKVM-In，副机可能连不上。"
+            "请右键安装目录里的「添加防火墙规则.bat」→ 以管理员身份运行。")
+
+
+class Server:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.port = int(cfg.get("port", 9999))
+        self.secret = str(cfg.get("secret") or "")
+        self.side = str(cfg.get("peer_side", "right")).lower()
+        self.sens = float(cfg.get("sensitivity", 1.0))
+        self.w, self.h = WinInput.screen_size()
+        self.pw, self.ph = int(cfg.get("peer_width", 0)), int(cfg.get("peer_height", 0))
+        self.active = "local"
+        self.vx, self.vy = WinInput.cursor_pos()
+        self.last_phys = (self.vx, self.vy)
+        self.conn: Connection | None = None
+        self.hooks = None
+        self.peer_proto = 1      # 握手后确定；<2 的老副机只能收相对位移
+        self.hide_cursor = cfg.get("hide_local_cursor", True) is not False
+        self.raw_stat = RateStat("主机原始位移")
+        self._frac_sy = 0.0     # 纵向按副机分辨率缩放时的小数余量
+        self.rtt = None         # 往返时延（秒），对端回报后才有效
+        self.peer_hz = None     # 副机最近的注入帧率
+        self.axis_scale = cfg.get("match_peer_scale", False) is True
+        self.suppress_raw_until = 0.0
+        self._frac_x = 0.0
+        self._frac_y = 0.0
+        self.last_pong = time.monotonic()
+        self.stop = threading.Event()
+        self.clip = ClipSync(self._send)
+        self.lock = threading.Lock()
+
+    # ---------- 网络 ----------
+    def _send(self, obj: dict) -> bool:
+        c = self.conn
+        return bool(c and c.alive and c.send(obj))
+
+    def _on_msg(self, m: dict):
+        t = m.get("t")
+        if t == "hello":
+            if not self.secret or m.get("secret") != self.secret:
+                log("[net] 客户端密钥不匹配或本机未配置密钥，拒绝")
+                return False
+            self.peer_proto = int(m.get("proto", 1) or 1)
+            pw = int(m.get("w", 0) or 0)
+            ph = int(m.get("h", 0) or 0)
+            if pw > 0 and ph > 0:
+                self.pw, self.ph = pw, ph
+            log(f"[net] 客户端接入，屏幕 {self.pw}x{self.ph}，位置={self.side}，"
+                f"协议 v{self.peer_proto}"
+                f"（{'绝对坐标+时间戳' if self.peer_proto >= 2 else '相对位移，建议升级副机'}）")
+            self._send({"t": "hello_ack", "w": self.w, "h": self.h, "proto": PROTO})
+            self.last_pong = time.monotonic()
+        elif t == "pong":
+            now = time.monotonic()
+            self.last_pong = now
+            try:
+                if m.get("ts"):
+                    self.rtt = max(0.0, time.perf_counter() - float(m["ts"]))
+                if m.get("hz") is not None:
+                    self.peer_hz = int(m["hz"])
+            except (TypeError, ValueError):
+                pass
+        elif t == "clip":
+            self.clip.apply_remote(m.get("text", ""))
+
+    def _on_close(self):
+        log("[net] 客户端断开，已释放控制")
+        with self.lock:
+            self.conn = None
+        self.force_local("客户端断开")
+
+    def _listen(self):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            s.bind(("0.0.0.0", self.port))
+        except OSError as e:
+            log(f"[net] 端口 {self.port} 绑定失败：{e}（可能被其他程序占用，或权限不足）")
+            return
+        s.listen(1)
+        s.settimeout(0.5)
+        log(f"[net] 监听 0.0.0.0:{self.port}，等待客户端连接…")
+        hint = firewall_hint()
+        if hint:
+            log(hint)
+        while not self.stop.is_set():
+            try:
+                cli, addr = s.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            except Exception as e:
+                log(f"[net] accept 异常: {e}")
+                continue
+            with self.lock:
+                if self.conn and self.conn.alive:
+                    cli.close()
+                    continue
+                try:
+                    cli.settimeout(None)   # 先转阻塞模式，再交给接收线程
+                except OSError:
+                    pass
+                self.conn = Connection(cli, self._on_msg, self._on_close, log)
+                self.conn.start()
+            log(f"[net] 已接受 {addr[0]}:{addr[1]}")
+        s.close()
+
+    def _heartbeat(self):
+        while not self.stop.is_set():
+            self._send({"t": "ping", "ts": time.perf_counter()})
+            if time.monotonic() - self.last_pong > 8.0 and self.active == "peer":
+                log("[net] 心跳超时，释放控制")
+                self.force_local("心跳超时")
+            self.stop.wait(2.0)
+
+    def _link_stat(self):
+        """控制对端时打一行链路指标：RTT + 副机实际注入帧率。"""
+        while not self.stop.is_set():
+            self.stop.wait(5.0)
+            c = self.conn
+            if c and c.alive and self.active == "peer":
+                rtt = f"{self.rtt * 1000:.1f}ms" if self.rtt is not None else "未知（副机版本旧）"
+                hz = f"{self.peer_hz} 帧/s" if self.peer_hz is not None else "未知（副机版本旧）"
+                log(f"[stat] 链路：RTT {rtt}，副机注入 {hz}")
+
+    # ---------- 跨屏切换 ----------
+    def _cursor_hidden(self, hidden: bool) -> None:
+        """控制权在对端时把本机光标藏起来，避免它悬在旧屏幕上。"""
+        if not self.hide_cursor or self.hooks is None:
+            return
+        if hidden:
+            mark_hidden()
+        try:
+            self.hooks.set_cursor_hidden(hidden)
+        except Exception as e:
+            log(f"[cursor] 切换本机光标失败: {e}")
+        if not hidden:
+            clear_hidden()
+
+    def _yscale(self) -> float:
+        return max(0.01, (self.ph - 1) / max(1, self.h - 1)) if self.ph else 1.0
+
+    def _peer_y(self) -> int:
+        return clamp(int(self.vy * self._yscale()), 0, max(0, self.ph - 1))
+
+    def switch_to_peer(self):
+        if not (self.conn and self.conn.alive):
+            return
+        self.active = "peer"
+        px = 0 if self.side == "right" else max(0, self.pw - 1)
+        self._send({"t": "abs", "x": px, "y": self._peer_y()})
+        self._send({"t": "focus"})
+        self._cursor_hidden(True)
+        log(f">>> 鼠标进入对端屏幕 ({self.side})")
+
+    def switch_to_local(self):
+        self._cursor_hidden(False)
+        self.active = "local"
+        x = self.w - 1 if self.side == "right" else 0
+        y = clamp(self.vy, 0, self.h - 1)
+        self.suppress_raw_until = time.perf_counter() + 0.08
+        WinInput.warp_cursor(x, y, magic=True)
+        self.last_phys = (x, y)
+        self.vx, self.vy = x, y
+        self._send({"t": "unfocus"})
+        log("<<< 鼠标返回本机屏幕")
+
+    def force_local(self, reason: str = ""):
+        self._cursor_hidden(False)
+        if self.active != "local":
+            self.active = "local"
+            x = self.w // 2
+            y = self.h // 2
+            self.suppress_raw_until = time.perf_counter() + 0.1
+            WinInput.warp_cursor(x, y, magic=True)
+            self.last_phys = (x, y)
+            self.vx, self.vy = x, y
+        log(f"[release] 已释放控制{('：' + reason) if reason else ''}")
+
+    # ---------- 钩子回调 ----------
+    def on_mouse(self, wparam, info, extra):
+        if extra == MAGIC:
+            return False  # 自己 warp 的事件放行，不参与逻辑
+        if self.active != "peer":
+            return False  # 本机屏幕，正常处理
+        c = self.conn
+        if not (c and c.alive):
+            return True
+        if wparam in WPARAM_TO_BTN:
+            btn = WPARAM_TO_BTN[wparam]
+            data = 0
+            if wparam in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+                hi = (int(info.mouseData) >> 16) & 0xFFFF
+                btn = ("x1" if hi == XBUTTON1 else "x2") + ("down" if wparam == WM_XBUTTONDOWN else "up")
+                data = XBUTTON1 if hi == XBUTTON1 else XBUTTON2
+            c.send({"t": "btn", "code": btn, "data": data})
+        elif wparam in (WM_MOUSEWHEEL, WM_MOUSEHWHEEL):
+            delta = ctypes.c_short((int(info.mouseData) >> 16) & 0xFFFF).value
+            c.send({"t": "wheel", "d": delta, "h": wparam == WM_MOUSEHWHEEL})
+        return True  # 拦截，避免本机响应
+
+    def on_key(self, wparam, info):
+        vk = int(info.vkCode)
+        up = bool(int(info.flags) & LLKHF_UP)
+        ext = bool(int(info.flags) & LLKHF_EXTENDED)
+        # 紧急解锁：Ctrl+Alt+Shift+End
+        if vk == VK_END and not up and WinInput.key_down(VK_CONTROL) and \
+                WinInput.key_down(VK_MENU) and WinInput.key_down(VK_SHIFT):
+            self.force_local("紧急解锁热键")
+            return True
+        if self.active == "peer":
+            c = self.conn
+            if c and c.alive:
+                c.send({"t": "key", "vk": vk, "scan": int(info.scanCode),
+                        "ext": ext, "up": up})
+            return True
+        return False
+
+    def on_raw(self, dx, dy):
+        if time.perf_counter() < self.suppress_raw_until:
+            return
+        c = self.conn
+        if not (c and c.alive):
+            return
+        self.raw_stat.hit()
+        fx = dx * self.sens + self._frac_x
+        fy = dy * self.sens + self._frac_y
+        dx = int(fx)
+        dy = int(fy)
+        self._frac_x = fx - dx
+        self._frac_y = fy - dy
+        if dx == 0 and dy == 0:
+            return
+
+        if self.active == "local":
+            px, py = WinInput.cursor_pos()
+            if (px, py) != self.last_phys:
+                self.vx, self.vy = px, py
+                self.last_phys = (px, py)
+            else:
+                # 光标被屏幕边缘卡住，用原始位移继续推进
+                self.vx += dx
+                self.vy = clamp(self.vy + dy, 0, self.h - 1)
+            crossed = (self.side == "right" and self.vx >= self.w) or \
+                      (self.side == "left" and self.vx < 0)
+            if crossed:
+                self.switch_to_peer()
+            return
+
+        # 控制对端：更新虚拟坐标并向客户端发送相对位移
+        self.vx += dx
+        self.vy = clamp(self.vy + dy, 0, self.h - 1)
+        back = (self.side == "right" and self.vx < self.w) or \
+               (self.side == "left" and self.vx >= 0)
+        if back:
+            self.switch_to_local()
+            return
+        # 限制在对端屏幕范围内
+        if self.side == "right":
+            self.vx = min(self.vx, self.w + max(0, self.pw - 1))
+        else:
+            self.vx = max(self.vx, -max(0, self.pw - 1))
+        # 绝对坐标：副机指针位置 = 主机指针位置的映射，不经过副机的指针加速度，
+        # 也不会有逐帧取整的累积误差；时间戳让副机按真实采样节奏播放。
+        if self.peer_proto >= 2 and self.pw > 0 and self.ph > 0:
+            px = (self.vx - self.w) if self.side == "right" else (self.pw - 1 + self.vx)
+            py = int(round(self.vy * self._yscale())) if self.axis_scale else int(self.vy)
+            c.send({"t": "mov",
+                    "x": clamp(px, 0, self.pw - 1),
+                    "y": clamp(py, 0, self.ph - 1),
+                    "ts": time.perf_counter()})
+            return
+        # 纵向缩放：默认 1:1（和横向一致、跟手且各向同性）；
+        # 需要「整块高度对整块高度」的等比映射时把 match_peer_scale 打开
+        if self.axis_scale:
+            fy = dy * self._yscale() + self._frac_sy
+            scaled_dy = int(fy)
+            self._frac_sy = fy - scaled_dy
+        else:
+            scaled_dy = dy
+        if dx or scaled_dy:
+            c.send({"t": "rel", "dx": dx, "dy": scaled_dy})
+
+    # ---------- 启动 ----------
+    def run(self):
+        hooks = HookEngine(self.on_mouse, self.on_key, self.on_raw, log)
+        self.hooks = hooks
+        hooks.start()
+        if not hooks.wait_ready():
+            log("[hook] 钩子安装失败，无法启动服务端")
+            self.stop.set()
+            return
+        threading.Thread(target=self.clip.loop, daemon=True, name="clip").start()
+        threading.Thread(target=self._listen, daemon=True, name="listen").start()
+        threading.Thread(target=self._heartbeat, daemon=True, name="hb").start()
+        threading.Thread(target=self.raw_stat.loop, daemon=True, name="stat").start()
+        threading.Thread(target=self._link_stat, daemon=True, name="linkstat").start()
+        log(f"服务端就绪：本机 {self.w}x{self.h}，对端位于{self.side}侧")
+        log("紧急解锁：Ctrl + Alt + Shift + End ；Ctrl+C 退出")
+        try:
+            while not self.stop.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop.set()
+            hooks.stop()
+            self.raw_stat.stop.set()
+            if self.conn:
+                self.conn.close()
+            self.clip.stop.set()
+            log("服务端已退出")
