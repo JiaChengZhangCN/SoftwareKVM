@@ -14,6 +14,7 @@ from .buttons import WPARAM_TO_BTN
 from .clipboard import ClipSync
 from .constants import PROTO
 from .cursor import clear_hidden, mark_hidden
+from .edgegate import DEFAULT_DELAY_MS, DEFAULT_MARGIN, EdgeGate
 from .logutil import log
 from .protocol import Connection
 from .stats import RateStat
@@ -72,6 +73,13 @@ class Server:
         self.stop = threading.Event()
         self.clip = ClipSync(self._send)
         self.lock = threading.Lock()
+        self.gate = EdgeGate(
+            cfg.get("switch_delay_ms", DEFAULT_DELAY_MS),
+            cfg.get("switch_lock_margin", DEFAULT_MARGIN),
+            cfg.get("switch_lock_corners", "auto"),
+            self.side,
+        )
+        self._gate_told = False   # 每段「被闸门挡住」只报一次日志
 
     # ---------- 网络 ----------
     def _send(self, obj: dict) -> bool:
@@ -239,9 +247,15 @@ class Server:
     def switch_to_peer(self):
         if not (self.conn and self.conn.alive):
             return
+        self.gate.reset()
+        self._gate_told = False
         self.active = "peer"
         px = 0 if self.side == "right" else max(0, self.pw - 1)
         self._send({"t": "abs", "x": px, "y": self._peer_y()})
+        # 切屏那一刻先同步剪贴板：Deskflow 也是在离开主屏时补一次剪贴板。
+        # 同一条 TCP 流里先于 focus 到达，所以过屏后可以直接粘贴，
+        # 不用等轮询线程下一个 0.35s 周期（否则常出现「刚复制过来粘不到」）。
+        self.clip.sync_now()
         self._send({"t": "focus"})
         self._cursor_hidden(True)
         log(f">>> 鼠标进入对端屏幕 ({self.side})")
@@ -249,6 +263,8 @@ class Server:
     def switch_to_local(self):
         self._cursor_hidden(False)
         self.active = "local"
+        self.gate.reset()
+        self._gate_told = False
         x = self.w - 1 if self.side == "right" else 0
         y = clamp(self.vy, 0, self.h - 1)
         self.suppress_raw_until = time.perf_counter() + 0.08
@@ -260,6 +276,7 @@ class Server:
 
     def force_local(self, reason: str = ""):
         self._cursor_hidden(False)
+        self.gate.reset()
         if self.active != "local":
             self.active = "local"
             x = self.w // 2
@@ -337,7 +354,20 @@ class Server:
             crossed = (self.side == "right" and self.vx >= self.w) or \
                       (self.side == "left" and self.vx < 0)
             if crossed:
-                self.switch_to_peer()
+                # 顶到边了，但「顶到」不等于「要走」：角落死区与切换延迟在这里拦一道，
+                # 拦住时把虚拟坐标夹在最后一个像素上（物理指针本来也出不去），
+                # 继续往外推仍在计时，一退回安全区就撤销等待。
+                if self.gate.step(time.perf_counter(), self.vy, self.h):
+                    self.switch_to_peer()
+                else:
+                    self.vx = clamp(self.vx, 0, max(0, self.w - 1))
+                    if not self._gate_told:
+                        # 每段「卡在边上」只报一次，否则 125Hz 会刷屏
+                        self._gate_told = True
+                        log(f"[edge] 顶到出口边但没切屏：{self.gate.block_reason(self.vy, self.h)}")
+                return
+            self.gate.reset()
+            self._gate_told = False
             return
 
         # 控制对端：更新虚拟坐标并向客户端发送相对位移
@@ -389,6 +419,7 @@ class Server:
         threading.Thread(target=self.raw_stat.loop, daemon=True, name="stat").start()
         threading.Thread(target=self._link_stat, daemon=True, name="linkstat").start()
         log(f"服务端就绪：本机 {self.w}x{self.h}，对端位于{self.side}侧")
+        log(f"[edge] {self.gate.describe()}")
         log("紧急解锁：Ctrl + Alt + Shift + End ；Ctrl+C 退出")
         try:
             while not self.stop.is_set():

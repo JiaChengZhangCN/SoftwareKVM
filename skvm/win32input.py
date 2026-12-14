@@ -87,6 +87,9 @@ WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_EX_NOACTIVATE = 0x00000080, 0x00000020, 
 WM_APP_CURSOR = 0x8002
 SMTO_ABORTIFHUNG = 0x0002
 SPI_SETCURSORS = 0x0057
+# 指针加速度（「提高指针精确度」）：SPI_GETMOUSE 读三个阈值，全 0 表示 1:1
+SPI_GETMOUSE, SPI_SETMOUSE = 0x0003, 0x0004
+SPI_GETMOUSESPEED, SPI_SETMOUSESPEED = 0x0070, 0x0071
 SPIF_SENDCHANGE = 0x0002
 THREAD_PRIORITY_ABOVE_NORMAL = 1
 
@@ -465,6 +468,59 @@ def restore_system_cursors() -> bool:
         return False
 
 
+class _NoMouseAccel:
+    """临时把指针加速度关成 1:1，退出时原样还原。
+
+    参考 Deskflow 的 deskMouseRelativeMove：SendInput 的相对位移会先过系统
+    「提高指针精确度」（加速曲线），小幅慢移被放大、快速甩动被压缩，
+    结果是我们算好的 dx/dy 到了屏幕上不再是同一个数。绝对定位不走这条曲线，
+    所以这份顾虑只影响相对位移注入（老协议 / 直通 rel）。
+
+    只在加速真的开着时才动系统设置，本来就是 1:1 就直接跳过，避免无谓的
+    SystemParametersInfo 往返；异常时静默放行，宁可有一点加速也不要丢输入。
+    """
+
+    __slots__ = ("_acc", "_speed", "_on")
+
+    def __init__(self):
+        self._acc = None
+        self._speed = None
+        self._on = False
+
+    def __enter__(self):
+        try:
+            acc = (ctypes.c_int * 3)()
+            if not user32.SystemParametersInfoW(SPI_GETMOUSE, 0, ctypes.byref(acc), 0):
+                return self
+            if not (acc[0] or acc[1] or acc[2]):
+                return self                      # 已经是 1:1
+            speed = ctypes.c_int(0)
+            got_speed = bool(user32.SystemParametersInfoW(
+                SPI_GETMOUSESPEED, 0, ctypes.byref(speed), 0))
+            flat = (ctypes.c_int * 3)(0, 0, 0)
+            ok = bool(user32.SystemParametersInfoW(SPI_SETMOUSE, 0, ctypes.byref(flat), 0))
+            self._acc = acc
+            self._speed = speed.value if got_speed else None
+            self._on = ok
+        except Exception:
+            self._on = False
+        return self
+
+    def __exit__(self, *_exc):
+        if self._on:
+            try:
+                if self._acc is not None:
+                    user32.SystemParametersInfoW(SPI_SETMOUSE, 0, ctypes.byref(self._acc), 0)
+                if self._speed is not None:
+                    sp = ctypes.c_int(int(self._speed))
+                    user32.SystemParametersInfoW(
+                        SPI_SETMOUSESPEED, 0, ctypes.byref(sp), 0)
+            except Exception:
+                pass
+        self._on = False
+        return False
+
+
 class WinInput:
     """屏幕/光标、SendInput 注入、剪贴板读写。"""
 
@@ -499,7 +555,19 @@ class WinInput:
         WinInput._send(inp)
 
     @staticmethod
-    def move_rel(dx: int, dy: int, magic: bool = False) -> None:
+    def move_rel(dx: int, dy: int, magic: bool = False,
+                 one_to_one: bool = False) -> None:
+        """相对位移注入。one_to_one=True 时临时关掉系统指针加速，保证 1:1。"""
+        if not (dx or dy):
+            return
+        if one_to_one:
+            with _NoMouseAccel():
+                WinInput._move_rel_raw(dx, dy, magic)
+            return
+        WinInput._move_rel_raw(dx, dy, magic)
+
+    @staticmethod
+    def _move_rel_raw(dx: int, dy: int, magic: bool) -> None:
         inp = INPUT()
         inp.type = INPUT_MOUSE
         inp.mi.dwFlags = MOUSEEVENTF_MOVE

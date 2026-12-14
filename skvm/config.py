@@ -21,6 +21,13 @@ TEMPLATES = {
         "peer_side": "right", "sensitivity": 1.0,
         "peer_width": 0, "peer_height": 0,
         "hide_local_cursor": True, "match_peer_scale": False,
+        # 切屏防误触（参考 Deskflow 的 dead corners / switchDelay）
+        # 角落死区：出口边上下两端各 N 像素内不切屏，避免点关闭按钮时跳屏；0=关
+        "switch_lock_margin": 48,
+        # 锁哪些角：auto=出口边那一侧的上下角 / "none" / "top-left,bottom-right"
+        "switch_lock_corners": "auto",
+        # 必须在边缘停留多少毫秒才真的切屏；0=碰边即切（退回安全区会立刻撤销）
+        "switch_delay_ms": 0,
     },
     "client": {
         "role": "client", "server_ip": "192.168.1.100",

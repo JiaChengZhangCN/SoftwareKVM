@@ -69,7 +69,9 @@ class Client:
             if self.pacer is not None:
                 self.pacer.push_rel(dx, dy, m.get("ts"))
             else:
-                WinInput.move_rel(dx, dy, magic=True)
+                # 相对位移要 1:1：否则系统「提高指针精确度」会把慢移放大、
+                # 快甩压缩，主机算好的位移到这边就不是同一个数了
+                WinInput.move_rel(dx, dy, magic=True, one_to_one=True)
         elif t == "abs":
             x = clamp(int(m.get("x", 0)), 0, max(0, self.w - 1))
             y = clamp(int(m.get("y", 0)), 0, max(0, self.h - 1))

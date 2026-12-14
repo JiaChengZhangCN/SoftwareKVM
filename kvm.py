@@ -19,6 +19,7 @@ from skvm.client import Client
 from skvm.clipboard import ClipSync
 from skvm.config import LEGACY_DEFAULT_SECRET, TEMPLATES
 from skvm.constants import MAX_QUEUE, PROTO
+from skvm.edgegate import EdgeGate
 from skvm.cursor import (
     CURSOR_FLAG, clear_hidden, heal_cursor_state, mark_hidden, repaint_cursor,
 )
@@ -33,7 +34,8 @@ from skvm.win32input import HookEngine, WinInput
 
 __all__ = [
     "BTN_TO_FLAGS", "CURSOR_FLAG", "ClipSync", "Client", "HERE", "HookEngine",
-    "LEGACY_DEFAULT_SECRET", "LOG_PATH", "MAX_QUEUE", "MotionPacer", "PROTO",
+    "EdgeGate", "LEGACY_DEFAULT_SECRET", "LOG_PATH", "MAX_QUEUE",
+    "MotionPacer", "PROTO",
     "RateStat", "Server", "TEMPLATES", "WPARAM_TO_BTN", "WinInput",
     "btn_mouse_data", "buttontest", "clamp", "clear_hidden", "cursor_test",
     "firewall_hint", "heal_cursor_state", "log", "main", "mark_hidden",

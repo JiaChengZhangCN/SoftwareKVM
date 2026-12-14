@@ -7,9 +7,9 @@
     编排      cli
     诊断      diagnostics
     业务      server / client
-    组件      pacer / clipboard / cursor / stats / config
+    组件      pacer / clipboard / cursor / edgegate / stats / config
     基础      buttons / constants / util / logutil / paths
     外部      win32input（Win32 封装）/ protocol（帧协议）/ predict（卡尔曼）
 """
 
-__version__ = "1.9.2"
+__version__ = "2.0.0"
