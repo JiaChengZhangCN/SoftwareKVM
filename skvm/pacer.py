@@ -33,6 +33,14 @@ class MotionPacer(threading.Thread):
     """
 
     TICK = 0.002
+    # 自适应缓冲上限。缓冲是「丝滑」与「跟手」之间唯一的旋钮，而它一旦涨上去
+    # 就再也不会自己降（旧的滞回带是 0.1%~1%，一次饥饿就再也回不去），
+    # 于是几十秒后手感变成「拖着一根皮筋」。上限压到 12ms：
+    # 超过这个量的抖动不再靠加缓冲吸收，改为丢中间帧（见 _play）。
+    MAX_DELAY = 0.012
+    # 积压预算：队尾排期领先播放时钟超过 delay+此值，就快进到队尾。
+    # 丢掉几帧中间画面几乎看不出来，而延迟一旦累积就是全程可感知的。
+    MAX_LAG = 0.025
 
     def __init__(self, log_fn=log, delay_ms: float | None = None,
                  predict: object = "auto"):
@@ -66,6 +74,7 @@ class MotionPacer(threading.Thread):
         # 预测补偿：把「缓冲延迟造成的一帧滞后」用速度外推补回来。
         # 传 "auto" 用默认参数；传数字=补偿毫秒数（同时开启）；传 False/0 关闭。
         self.predict = self._make_predict(predict)
+        self.n_skip = 0               # 积压快进次数（丢了中间帧）
         self.n_off = 0                # 有补偿量的 tick 数（占比即「预测量」）
         self.sum_off = 0.0            # |补偿| 累计，用来报平均补偿像素
         self.off_active = False
@@ -236,6 +245,14 @@ class MotionPacer(threading.Thread):
             live = bool(self.q)
             if live:
                 self.n_tick += 1         # 分母：有帧可播的 tick
+                # 延迟优先：积压（队尾排期 - 播放时钟）超过预算就直接快进到队尾，
+                # 把中间帧丢掉。网络来一次 60ms 尖峰，队列就会多压进七八帧，
+                # 光靠下面那个 ±10% 的伺服要吃好几秒——这几秒正好就是用户说的「肉」。
+                # 丢几帧中间画面眼睛看不出来，拖 20ms 全程都能感觉到。
+                lag = self.q[-1][0] - self.play_t
+                if lag > self.delay + self.MAX_LAG:
+                    self.play_t = self.q[-1][0] - self.delay
+                    self.n_skip += 1
                 # 伺服：队尾样本的排期应落在播放时钟之后约 delay。
                 # 偏厚（突发把排期挤到后面）就短暂加速播放把多余延迟吃掉；
                 # 否则每来一次突发就永久累加几毫秒，几十秒后手感就明显变「肉」。
@@ -283,9 +300,16 @@ class MotionPacer(threading.Thread):
                 self.off_active = False
             ix, iy = int(round(x)), int(round(y))
             if self.emitted != (ix, iy):
-                WinInput.move_to(ix, iy)
                 self.emitted = (ix, iy)
                 self.n_inject += 1
+                target_px = (ix, iy)
+            else:
+                target_px = None
+        # 注入放到锁外：SendInput 是内核调用，慢的时候能到几十毫秒。
+        # 收包线程（回 pong、push 新帧）抢的是同一把锁，把它压在锁内
+        # 会让「网络 RTT」凭空多出我们的注入耗时——诊断数据自己骗自己。
+        if target_px is not None:
+            WinInput.move_to(*target_px)
             if live and not self.q:
                 self.anchor_ts = None    # 这段运动播完了：下一段重新定锚，清掉累积延迟
 
@@ -344,21 +368,24 @@ class MotionPacer(threading.Thread):
             n_in, n_inject, n_late = self.n_in, self.n_inject, self.n_late
             n_tick, n_starve, depth = self.n_tick, self.n_starve, self.max_depth
             n_off, sum_off = self.n_off, self.sum_off
+            n_skip = self.n_skip
             self.n_in = self.n_inject = self.n_late = 0
             self.n_tick = self.n_starve = 0
             self.max_depth = 0
+            self.n_skip = 0
             self.n_off = 0
             self.sum_off = 0.0
             starve = (n_starve / n_tick) if n_tick else 0.0
-            # 缓冲厚度自寻优（AIMD，避免来回震荡）：
-            # 老是播到「没帧可播」就 +3ms，一直不饿就 -1ms。
-            # 这是「丝滑」与「跟手」之间唯一的旋钮。
+            # 缓冲厚度自寻优（AIMD）：延迟优先。
+            # 旧的「+3ms 容易 / -1ms 要饿到 0.1% 以下」是单向阀——一次饥饿之后
+            # starve 永远 ≥0.01%，于是 delay 只涨不跌，实测一路顶到上限。
+            # 现在带宽放大到 0.8%~2%：真的常常饿才 +2ms，不饿就 -2ms 往回收。
             if self.fixed_delay is None:
                 floor = max(0.006, self.base * 0.9)
-                if starve > 0.01:
-                    self.delay = min(self.delay + 0.003, 0.030)
-                elif starve < 0.001:
-                    self.delay = max(self.delay - 0.001, floor)
+                if starve > 0.02:
+                    self.delay = min(self.delay + 0.002, self.MAX_DELAY)
+                elif starve < 0.008:
+                    self.delay = max(self.delay - 0.002, floor)
             delay, base = self.delay, self.base
         if not n_in:
             return ""
@@ -369,4 +396,6 @@ class MotionPacer(threading.Thread):
         if n_off:
             line += (f"；预测补偿 {n_off * 100.0 / n_tick:.0f}% 的节拍，"
                      f"平均 {sum_off / n_off:.1f}px" if n_tick else "")
+        if n_skip:
+            line += f"；积压快进 {n_skip} 次（丢中间帧，换延迟）"
         return line
