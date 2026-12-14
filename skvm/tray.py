@@ -17,9 +17,10 @@ import sys
 import tempfile
 import threading
 import time
-import winreg
 from ctypes import wintypes
 
+from . import autostart as autostart_mod
+from .paths import HERE
 from .win32input import POINT, WNDCLASSW, WNDPROC
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -53,7 +54,9 @@ LR_LOADFROMFILE, LR_DEFAULTSIZE = 0x10, 0x40
 ID_SETTINGS, ID_LOG, ID_AUTOSTART, ID_STATUS, ID_QUIT = 1, 2, 3, 4, 5
 MENU_STATE_CMD = 100  # 菜单「状态」项专用：只读展示，点了不处理
 
-AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+# 第二个实例请已有实例「打开设置」的请求文件：跨完整性级别时窗口消息会被 UIPI 拦掉，
+# 而文件没有完整性标签，普通权限写的请求，管理员权限的实例照样能读到。
+WAKE_FLAG = os.path.join(HERE, "wake.request")
 
 
 class GUID(ctypes.Structure):
@@ -149,28 +152,21 @@ def app_icon():
     return user32.LoadIconW(None, ctypes.cast(32512, wintypes.LPCWSTR))  # IDI_APPLICATION
 
 
-def autostart_command() -> str | None:
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_READ) as k:
-            v, _ = winreg.QueryValueEx(k, "SoftwareKVM")
-            return str(v)
-    except OSError:
-        return None
+def request_wake(hwnd: int) -> str:
+    """请已有实例打开设置；返回 message / file / none。
 
-
-def set_autostart(enable: bool, exe: str) -> bool:
+    自启任务以管理员权限运行时，本进程（普通权限）的 PostMessage 会被 UIPI 拒绝
+    （窗口找得到、消息进不去）。此时退回落一个请求文件，由高权限实例的消息循环
+    轮询取走 —— 用户点桌面图标不该为此再见一次 UAC。
+    """
+    if hwnd and user32.PostMessageW(hwnd, WM_WAKE, 0, 0):
+        return "message"
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as k:
-            if enable:
-                winreg.SetValueEx(k, "SoftwareKVM", 0, winreg.REG_SZ, f'"{exe}"')
-            else:
-                try:
-                    winreg.DeleteValue(k, "SoftwareKVM")
-                except FileNotFoundError:
-                    pass
-        return True
+        with open(WAKE_FLAG, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+        return "file"
     except OSError:
-        return False
+        return "none"
 
 
 class TrayHost:
@@ -256,7 +252,7 @@ class TrayHost:
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(h, MF_STRING, ID_SETTINGS, "打开设置…")
         user32.AppendMenuW(h, MF_STRING, ID_LOG, "查看日志")
-        auto = MF_STRING | (MF_CHECKED if autostart_command() else 0)
+        auto = MF_STRING | (MF_CHECKED if autostart_mod.enabled() else 0)
         user32.AppendMenuW(h, auto, ID_AUTOSTART, "开机自动启动")
         user32.AppendMenuW(h, MF_SEPARATOR, 0, None)
         user32.AppendMenuW(h, MF_STRING, ID_QUIT, "退出")
@@ -282,11 +278,16 @@ class TrayHost:
             self.open_log()
         elif cmd == ID_AUTOSTART:
             exe = sys.executable if getattr(sys, "frozen", False) else os.path.abspath(sys.argv[0])
-            enable = not autostart_command()
-            if not set_autostart(enable, exe):
-                user32.MessageBoxW(None, "修改开机自启失败（注册表不可写）", APP_NAME, 0x10)
+            enable = not autostart_mod.enabled()
+            ok, msg = (autostart_mod.install_task(exe, HERE) if enable
+                       else autostart_mod.remove_task())
+            if ok:
+                self.log(f"[tray] 开机自启={'开' if enable else '关'}：{msg}")
             else:
-                self.log(f"[tray] 开机自启={'开' if enable else '关'}")
+                user32.MessageBoxW(
+                    None, f"修改开机自启失败：\n{msg}\n\n"
+                          "登录任务需要最高权限，请以管理员身份运行本程序后再切换，"
+                          "或右键安装包勾选「开机自启」重装一次。", APP_NAME, 0x10)
         elif cmd == ID_QUIT:
             self.quit()
 
@@ -411,6 +412,13 @@ class TrayHost:
         return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _tick(self):
+        if os.path.exists(WAKE_FLAG):
+            try:
+                os.remove(WAKE_FLAG)
+            except OSError:
+                pass
+            self.log("[tray] 收到另一个实例的设置请求")
+            threading.Thread(target=self.open_settings, daemon=True).start()
         state, _ = self._state()
         if state != self._last_state:
             if self._last_state is not None:
@@ -499,8 +507,13 @@ def run_tray(engine, role: str, cfg: dict, cfg_path: str, log=print,
         old = find_existing()
         if old:
             # 已有实例：唤起它的设置窗口，自己退出
-            user32.PostMessageW(old, WM_WAKE, 0, 0)
-            log("[tray] 已在运行，唤起已有实例的设置窗口")
+            how = request_wake(old)
+            if how == "message":
+                log("[tray] 已在运行，唤起已有实例的设置窗口")
+            elif how == "file":
+                log("[tray] 已在运行（权限更高），已通过请求文件唤起设置")
+            else:
+                log("[tray] 已在运行；无法唤起设置，请右键托盘图标选「打开设置」")
             return
     host = TrayHost(engine, role, cfg, cfg_path, log, log_path)
     action = host.run()

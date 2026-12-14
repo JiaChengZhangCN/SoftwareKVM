@@ -198,10 +198,13 @@ $chkDesktop.Checked = $true
 $g3.Controls.Add($chkDesktop)
 
 $chkStartup = New-Object System.Windows.Forms.CheckBox
-$chkStartup.Text = "开机自动启动"
-$chkStartup.Location = New-Object System.Drawing.Point(300, 26)
-$chkStartup.Size = New-Object System.Drawing.Size(200, 24)
+$chkStartup.Text = "开机自启（管理员权限）"
+$chkStartup.Location = New-Object System.Drawing.Point(290, 26)
+$chkStartup.Size = New-Object System.Drawing.Size(310, 24)
 $g3.Controls.Add($chkStartup)
+
+$tipStartup = New-Object System.Windows.Forms.ToolTip
+$tipStartup.SetToolTip($chkStartup, "登录时由计划任务以最高权限启动，不弹 UAC。两台都勾选，跨屏才能操作对方的「以管理员身份运行」窗口。不勾选则完全不开机自启。")
 
 $chkFirewall = New-Object System.Windows.Forms.CheckBox
 $chkFirewall.Text = "添加防火墙规则（推荐，会弹一次 UAC 授权）"

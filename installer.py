@@ -6,8 +6,10 @@ installer.py —— 软件KVM 安装器
 安装内容：
   - kvm.exe、config.json、使用说明.txt
   - 桌面/开始菜单快捷方式、开始菜单卸载入口
-  - 可选：开机自启（HKCU Run）、防火墙入站规则（UAC 提权）
+  - 可选：开机自启（登录时以最高权限运行的计划任务）、防火墙入站规则
   - 注册 HKCU 卸载信息（设置-应用 里可见）
+
+防火墙与登录任务合并成**一次 UAC 提权**；提权被取消时自启退回 HKCU Run 并说明代价。
 """
 from __future__ import annotations
 
@@ -20,12 +22,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import winreg
 from ctypes import wintypes
 
+from skvm.autostart import (
+    LOGON_DELAY_S, create_args, delete_args, remove_run_value, set_run_value,
+    task_exists, task_run_level, write_task_xml,
+)
+
 APP_NAME = "软件KVM"
 APP_ID = "SoftwareKVM"
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 # 不再内置固定默认密钥：公开仓库里的固定密钥等于没有密钥。
 # 留空时安装器随机生成 16 位十六进制密钥，并在安装结果里显示给用户。
 SECRET_DEFAULT = ""
@@ -281,51 +289,59 @@ def write_fw_bat(path: str, exe_path: str, port: int) -> None:
 
 
 def add_firewall(exe_path: str, port: int) -> tuple:
-    """返回 (状态, 说明)。状态：ok / need_admin / failed。"""
-    steps = fw_commands(exe_path, port)
+    """只补防火墙（--fw-only 用）。返回 (状态, 说明)。"""
+    return provision(exe_path, os.path.dirname(exe_path), port,
+                     autostart=None, firewall=True)["fw"]
 
-    # 1) 已经是管理员：直接跑 netsh，省掉一次多余的 UAC
-    if is_admin():
-        errs = []
-        for name, args in steps:
-            _run_netsh(["advfirewall", "firewall", "delete", "rule", f"name={name}"])
-            rc, out = _run_netsh(args)
-            if rc != 0:
-                errs.append(out or f"退出码 {rc}")
-        if all(rule_exists(n) for n, _ in steps):
-            return "ok", "防火墙规则已添加（仅限本地子网）"
-        return "failed", "netsh 执行失败：" + ("；".join(errs) or "规则未生效")
 
-    # 2) 未提权：提权执行 bat，日志落盘便于定位真实原因
-    bat = os.path.join(tempfile.gettempdir(), "kvm_fw_admin.bat")
-    log = os.path.join(tempfile.gettempdir(), "kvm_fw_admin.log")
-    try:
-        os.remove(log)
-    except OSError:
-        pass
-    lines = [
-        "@echo off",
-        "setlocal",
-        f'set "LOG={log}"',
-        'echo [SoftwareKVM] %DATE% %TIME% >>"%LOG%"',
-    ]
-    for name, args in steps:
-        lines.append(f'netsh advfirewall firewall delete rule name="{name}" >>"%LOG%" 2>&1')
-        lines.append(_bat_netsh(args) + ' >>"%LOG%" 2>&1')
-    lines.append("exit /b %errorlevel%")
-    write_bat(bat, "\r\n".join(lines))
+def provision(exe: str, instdir: str, port: int,
+              autostart: bool | None, firewall: bool) -> dict:
+    """一次提权办完防火墙 + 登录任务。
 
-    ok, code, err = run_elevated("cmd.exe", f'/c "{bat}"')
-    try:
-        os.remove(bat)
-    except OSError:
-        pass
+    autostart: True=建任务并清 Run；False=删任务与 Run；None=不动。
+    分成两次 run_elevated 会让用户连看两个 UAC 弹窗，所以合到一个 bat。
+    返回 {"fw": (status, msg), "task": (status, msg)}，status ∈ ok/need_admin/failed/skip。
+    """
+    out = {"fw": ("skip", "未请求"), "task": ("skip", "未请求")}
+    fw_steps = fw_commands(exe, port) if firewall else []
 
-    # 3) 无论提权是否成功，都用 show 校验最终状态
-    if all(rule_exists(n) for n, _ in steps):
-        return "ok", "防火墙规则已添加（仅限本地子网）"
-    if not ok:
-        return "need_admin", ERR_ELEVATION_MAP.get(err, f"无法请求管理员权限（错误码 {err}）")
+    cmds: list[str] = []
+    for name, args in fw_steps:
+        cmds.append(f'netsh advfirewall firewall delete rule name="{name}"')
+        cmds.append(_bat_netsh(args))
+    xml_path = ""
+    if autostart:
+        try:
+            xml_path = write_task_xml(exe, instdir)
+            cmds.append(_bat_cmd(["schtasks"] + create_args(xml_path)))
+        except OSError as e:
+            out["task"] = ("failed", f"写入任务定义失败：{e}")
+    elif autostart is False and task_exists():
+        # 没装过任务就别为「删除」弹 UAC：schtasks 删不存在的任务也会失败
+        cmds.append(_bat_cmd(["schtasks"] + delete_args()))
+
+    ok, code, err, log = True, 0, 0, ""
+    if cmds:
+        bat = os.path.join(tempfile.gettempdir(), "kvm_provision.bat")
+        log = os.path.join(tempfile.gettempdir(), "kvm_provision.log")
+        try:
+            os.remove(log)
+        except OSError:
+            pass
+        lines = ["@echo off", "setlocal", f'set "LOG={log}"',
+                 'echo [SoftwareKVM] %DATE% %TIME% >>"%LOG%"']
+        lines += [c + ' >>"%LOG%" 2>&1' for c in cmds]
+        lines.append("exit /b 0")
+        write_bat(bat, "\r\n".join(lines))
+        if is_admin():
+            subprocess.run(["cmd.exe", "/c", bat], capture_output=True,
+                           creationflags=0x08000000, timeout=120)
+        else:
+            ok, code, err = run_elevated("cmd.exe", f'/c "{bat}"')
+        try:
+            os.remove(bat)
+        except OSError:
+            pass
 
     detail = ""
     try:
@@ -334,8 +350,66 @@ def add_firewall(exe_path: str, port: int) -> tuple:
         detail = "；".join(tail[-3:])
     except OSError:
         pass
-    return "failed", "防火墙规则添加失败" + (
-        f"：{detail}" if detail else f"（管理员执行返回码 {code}）")
+
+    if fw_steps:
+        if all(rule_exists(n) for n, _ in fw_steps):
+            out["fw"] = ("ok", "防火墙规则已添加（仅限本地子网）")
+        elif not ok:
+            out["fw"] = ("need_admin", ERR_ELEVATION_MAP.get(
+                err, f"无法请求管理员权限（错误码 {err}）"))
+        else:
+            out["fw"] = ("failed", "防火墙规则添加失败" + (
+                f"：{detail}" if detail else f"（管理员执行返回码 {code}）"))
+
+    if autostart is not None:
+        if autostart:
+            level = task_run_level()
+            if level == "highest":
+                remove_run_value()
+                out["task"] = ("ok", f"登录时以管理员权限自启（延迟 {LOGON_DELAY_S}s，不弹 UAC）")
+            elif level is not None:
+                remove_run_value()
+                out["task"] = ("failed", "任务已建立但权限级别不是最高："
+                                         f"当前用户可能不在管理员组（{level}）")
+            elif not ok:
+                out["task"] = ("need_admin", ERR_ELEVATION_MAP.get(
+                    err, f"无法请求管理员权限（错误码 {err}）"))
+            else:
+                out["task"] = ("failed", "计划任务创建失败" + (
+                    f"：{detail}" if detail else f"（管理员执行返回码 {code}）"))
+        else:
+            if task_exists():
+                out["task"] = ("failed", "旧的开机自启任务没能删除（需要管理员权限）")
+            else:
+                remove_run_value()
+                out["task"] = ("ok", "已关闭开机自启")
+    return out
+
+def _install_exe(src: str, dst: str) -> tuple[bool, str]:
+    """替换 kvm.exe，返回 (成功, 失败说明)。
+
+    自启任务以管理员权限运行后，普通安装器**杀不掉也覆盖不了**它（错误 5 / 占用）。
+    先常规 taskkill，失败就提权再杀一次——一次额外的 UAC 好过装不上。
+    """
+    subprocess.run(["taskkill", "/F", "/IM", "kvm.exe"], capture_output=True,
+                   creationflags=0x08000000)
+    try:
+        shutil.copy2(src, dst)
+        return True, ""
+    except OSError as e:
+        first = e
+    ok, _code, cerr = run_elevated("cmd.exe", "/c taskkill /F /IM kvm.exe")
+    time.sleep(0.6)
+    try:
+        shutil.copy2(src, dst)
+        return True, ""
+    except OSError:
+        why = "已取消管理员授权" if cerr == 1223 else (
+            f"提权结束进程失败，错误码 {cerr}" if not ok else "进程仍未退出")
+        return False, (f"无法写入 {dst}（{first}）。{why}。\n"
+                       "请先右键托盘图标选「退出」，或右键安装包→以管理员身份运行")
+
+
 
 
 def registry_uninstall(instdir: str, uninst: str, exe: str) -> None:
@@ -358,12 +432,14 @@ def registry_uninstall(instdir: str, uninst: str, exe: str) -> None:
         winreg.SetValueEx(key, "EstimatedSize", 0, winreg.REG_DWORD, max(1, size_kb))
 
 
-def set_autostart(exe: str, role: str) -> None:
-    """托盘版无参数启动，角色从 config.json 读。"""
-    key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                         r"Software\Microsoft\Windows\CurrentVersion\Run", 0, winreg.KEY_SET_VALUE)
-    with key:
-        winreg.SetValueEx(key, APP_ID, 0, winreg.REG_SZ, f'"{exe}"')
+def _bat_cmd(argv: list) -> str:
+    """把 argv 拼成 bat 里能直接跑的一行：含空格的参数加引号。"""
+    return " ".join(f'"{a}"' if (" " in a or '"' in a) else a for a in argv)
+
+
+def set_autostart(exe: str, role: str) -> bool:
+    """降级路径：任务建不成时退回 HKCU Run（自启但拿不到管理员权限）。"""
+    return set_run_value(exe)
 
 
 # ---------------- 安装 ----------------
@@ -376,12 +452,13 @@ def install(opts: dict, log=print) -> tuple:
     cfg_path = os.path.join(instdir, "config.json")
 
     os.makedirs(instdir, exist_ok=True)
-    subprocess.run(["taskkill", "/F", "/IM", "kvm.exe"], capture_output=True)
 
     src_exe = os.path.join(PAYLOAD, "kvm.exe")
     if not os.path.exists(src_exe):
         return False, f"安装包损坏：缺少 {src_exe}", []
-    shutil.copy2(src_exe, exe)
+    ok_exe, why = _install_exe(src_exe, exe)
+    if not ok_exe:
+        return False, why, []
 
     # 重装/升级时沿用已有密钥，避免副机突然连不上
     old_secret = ""
@@ -425,8 +502,14 @@ def install(opts: dict, log=print) -> tuple:
         "@echo off",
         "title 卸载 软件KVM",
         'cd /d "%TEMP%"',
+        # 防火墙规则、登录任务、管理员权限运行的实例，都需要提权才清得掉；
+        # 三件事任一存在就自我提权一次，避免删一半留下残渣。
+        "set NEED_ADMIN=0",
         'netsh advfirewall firewall show rule name="SoftwareKVM-In" >nul 2>&1',
-        "if %errorlevel%==0 (",
+        "if %errorlevel%==0 set NEED_ADMIN=1",
+        'schtasks /query /tn "SoftwareKVM" >nul 2>&1',
+        "if %errorlevel%==0 set NEED_ADMIN=1",
+        'if "%NEED_ADMIN%"=="1" (',
         "    net session >nul 2>&1",
         "    if %errorlevel% neq 0 (",
         '        powershell -NoProfile -Command "Start-Process -FilePath \'%~f0\' -Verb RunAs"',
@@ -434,6 +517,7 @@ def install(opts: dict, log=print) -> tuple:
         "    )",
         ")",
         "taskkill /F /IM kvm.exe >nul 2>&1",
+        'schtasks /delete /tn "SoftwareKVM" /f >nul 2>&1',
         'netsh advfirewall firewall delete rule name="SoftwareKVM-In" >nul 2>&1',
         'netsh advfirewall firewall delete rule name="SoftwareKVM-TCP" >nul 2>&1',
         'powershell -NoProfile -Command "Remove-ItemProperty -Path \'HKCU:\\Software\\'
@@ -463,28 +547,47 @@ def install(opts: dict, log=print) -> tuple:
         "workdir": instdir, "desc": f"卸载 {APP_NAME}",
     })
     make_shortcuts(shortcuts)
-
-    if opts.get("autostart"):
-        set_autostart(exe, role)
     registry_uninstall(instdir, uninst, exe)
 
     notes = []
-    info = {"fw": "skip", "fw_bat": ""}
+    info = {"fw": "skip", "fw_bat": "", "task": "skip"}
     if role == "server":
         # 无论防火墙是否添加成功，都把一键脚本放到安装目录，方便事后补或换端口后重跑
         fw_bat = os.path.join(instdir, "添加防火墙规则.bat")
         write_fw_bat(fw_bat, exe, port)
         info["fw_bat"] = fw_bat
-        if opts.get("firewall"):
-            status, msg = add_firewall(exe, port)
-            info["fw"] = status
-            log(f"[fw] {status} {msg}")
-            notes.append("防火墙：" + msg)
-            if status != "ok":
-                notes.append("请右键安装目录里的「添加防火墙规则.bat」→ 以管理员身份运行"
-                             "（不放行则副机连不上）")
+
+    # 防火墙 + 登录任务一次提权办完：分两次会让用户连看两个 UAC 弹窗
+    want_fw = role == "server" and bool(opts.get("firewall"))
+    want_task = bool(opts.get("autostart"))
+    res = provision(exe, instdir, port, autostart=want_task, firewall=want_fw)
+
+    fw_status, fw_msg = res["fw"]
+    info["fw"] = fw_status
+    if role == "server":
+        if want_fw:
+            log(f"[fw] {fw_status} {fw_msg}")
+        notes.append("防火墙：" + fw_msg)
+        if fw_status != "ok":
+            notes.append("请右键安装目录里的「添加防火墙规则.bat」→ 以管理员身份运行"
+                         "（不放行则副机连不上）")
     elif opts.get("firewall"):
         notes.append("客户端为主动外连，一般无需放行入站")
+
+    task_status, task_msg = res["task"]
+    info["task"] = task_status
+    if want_task:
+        log(f"[task] {task_status} {task_msg}")
+        if task_status == "ok":
+            notes.append("开机自启：" + task_msg)
+            notes.append("（两台都勾选，跨屏才能控制对方的「以管理员身份运行」窗口）")
+        else:
+            # 任务拿不到管理员权限时退回 HKCU Run：先保住「开机自启」这个承诺，
+            # 但要说清代价，别让用户以为管理员窗口已经能点了。
+            if set_autostart(exe, role):
+                notes.append("开机自启：已按普通权限自启（" + task_msg + "）")
+            notes.append("代价：跨屏无法操作管理员窗口。要补上，右键安装包→以管理员身份运行，"
+                         "勾选「开机自启」重装一次即可")
 
     summary = (f"安装完成\n\n位置：{instdir}\n角色："
                f"{'主机（服务端）' if role == 'server' else '副机（客户端）'}\n"
@@ -577,7 +680,8 @@ def cli_main(argv: list[str]) -> int:
     ap.add_argument("--secret", default=SECRET_DEFAULT, help="留空自动生成随机密钥")
     ap.add_argument("--desktop", dest="desktop", action="store_true", default=True)
     ap.add_argument("--no-desktop", dest="desktop", action="store_false")
-    ap.add_argument("--autostart", dest="autostart", action="store_true", default=False)
+    ap.add_argument("--autostart", dest="autostart", action="store_true", default=False,
+                    help="开机自启：建立「登录时以最高权限运行」的计划任务")
     ap.add_argument("--no-autostart", dest="autostart", action="store_false")
     ap.add_argument("--firewall", dest="firewall", action="store_true", default=True)
     ap.add_argument("--no-firewall", dest="firewall", action="store_false")

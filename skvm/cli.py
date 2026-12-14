@@ -24,6 +24,8 @@ USAGE = """软件KVM —— 一套鼠标键盘控制两台 Windows 电脑
     python kvm.py cursortest             验证本机光标隐藏（6 秒）
     python kvm.py buttontest [秒数]      按键诊断：侧键/多功能键真实发出什么
     python kvm.py wired on|off           副机切「有线直通」/「自适应缓冲」
+    python kvm.py autostart              查看开机自启状态（任务/权限级别/Run 值）
+    python kvm.py autostart on|off       开启/关闭（开启需要管理员权限）
 """
 
 
@@ -76,6 +78,47 @@ def wired_cmd(action: str, cfg_path: str | None = None) -> int:
     return 0
 
 
+def autostart_cmd(action: str = "") -> int:
+    """查看/切换开机自启。
+
+    自启由「登录时以最高权限运行」的计划任务承担；切换它需要管理员权限
+    （普通权限会被系统拒绝，这里如实报出来，不假装成功）。
+    """
+    from . import autostart as auto
+
+    key = action.strip().lower()
+    if key in ("on", "off", "开", "关"):
+        exe = sys.executable if getattr(sys, "frozen", False) else \
+            os.path.join(HERE, "kvm.py")
+        enable = key in ("on", "开")
+        ok, msg = (auto.install_task(exe, HERE) if enable else auto.remove_task())
+        print(("已开启：" if enable else "已关闭：") + msg if ok else f"失败：{msg}")
+        if not ok:
+            print("提示：登录任务需要最高权限，请以管理员身份运行本程序后再切换；"
+                  "或右键安装包勾选「开机自启」重装一次。")
+        return 0 if ok else 2
+
+    if key not in ("", "status", "状态"):
+        print("用法：kvm.exe autostart [on|off]")
+        return 2
+    lvl = auto.task_run_level()
+    run = auto.run_value()
+    print(f"登录任务 {auto.TASK_NAME}："
+          + ("已建立，权限 " + ("最高（可控制管理员窗口）" if lvl == "highest"
+                              else f"{lvl}（无法控制管理员窗口）" if lvl
+                              else "未知")
+             if auto.task_exists() else "未建立"))
+    print(f"HKCU Run 值：{run or '无'}")
+    if auto.task_exists() and lvl == "highest":
+        print("结论：登录时以管理员权限自启，不弹 UAC。")
+    elif run:
+        print("结论：自启走 Run 值（普通权限），跨屏无法操作管理员窗口。"
+              "要补上：右键安装包 → 以管理员身份运行 → 勾选「开机自启」重装。")
+    else:
+        print("结论：没有开机自启。")
+    return 0
+
+
 def _engine_run(engine):
     try:
         engine.run()
@@ -122,6 +165,10 @@ def main():
         _attach_console()
         sys.exit(wired_cmd(argv[1] if len(argv) > 1 else "on",
                            argv[2] if len(argv) > 2 else None))
+
+    if cmd == "autostart":
+        _attach_console()
+        sys.exit(autostart_cmd(argv[1] if len(argv) > 1 else ""))
 
     if cmd not in ("", "tray", "server", "client"):
         _attach_console()
