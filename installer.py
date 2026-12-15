@@ -33,7 +33,7 @@ from skvm.autostart import (
 
 APP_NAME = "软件KVM"
 APP_ID = "SoftwareKVM"
-VERSION = "2.2.0"
+VERSION = "2.2.1"
 # 不再内置固定默认密钥：公开仓库里的固定密钥等于没有密钥。
 # 留空时安装器随机生成 16 位十六进制密钥，并在安装结果里显示给用户。
 SECRET_DEFAULT = ""
@@ -385,6 +385,20 @@ def provision(exe: str, instdir: str, port: int,
                 out["task"] = ("ok", "已关闭开机自启")
     return out
 
+def _copy_retry(src: str, dst: str, tries: int = 5, wait: float = 0.25):
+    """杀进程后文件句柄不会立刻释放，copy 失败重试几次；返回最后一次异常或 None。"""
+    last = None
+    for i in range(tries):
+        try:
+            shutil.copy2(src, dst)
+            return None
+        except OSError as e:
+            last = e
+            if i + 1 < tries:
+                time.sleep(wait)
+    return last
+
+
 def _install_exe(src: str, dst: str) -> tuple[bool, str]:
     """替换 kvm.exe，返回 (成功, 失败说明)。
 
@@ -393,21 +407,19 @@ def _install_exe(src: str, dst: str) -> tuple[bool, str]:
     """
     subprocess.run(["taskkill", "/F", "/IM", "kvm.exe"], capture_output=True,
                    creationflags=0x08000000)
-    try:
-        shutil.copy2(src, dst)
+    first = _copy_retry(src, dst)
+    if first is None:
         return True, ""
-    except OSError as e:
-        first = e
     ok, _code, cerr = run_elevated("cmd.exe", "/c taskkill /F /IM kvm.exe")
     time.sleep(0.6)
-    try:
-        shutil.copy2(src, dst)
+    again = _copy_retry(src, dst)
+    if again is None:
         return True, ""
-    except OSError:
-        why = "已取消管理员授权" if cerr == 1223 else (
-            f"提权结束进程失败，错误码 {cerr}" if not ok else "进程仍未退出")
-        return False, (f"无法写入 {dst}（{first}）。{why}。\n"
-                       "请先右键托盘图标选「退出」，或右键安装包→以管理员身份运行")
+    why = "已取消管理员授权" if cerr == 1223 else (
+        f"提权结束进程失败，错误码 {cerr}" if not ok else "进程仍未退出")
+    detail = getattr(again, "strerror", "") or str(again)
+    return False, (f"无法写入 {dst}（{detail}）。{why}。\n"
+                   "请先右键托盘图标选「退出」，或右键安装包→以管理员身份运行")
 
 
 
@@ -455,10 +467,13 @@ def install(opts: dict, log=print) -> tuple:
 
     src_exe = os.path.join(PAYLOAD, "kvm.exe")
     if not os.path.exists(src_exe):
-        return False, f"安装包损坏：缺少 {src_exe}", []
+        return False, f"安装包损坏：缺少 {src_exe}", [], {}
     ok_exe, why = _install_exe(src_exe, exe)
     if not ok_exe:
-        return False, why, []
+        # 返回值必须和成功路径一样是 4 元组：这里少一个空字典，调用方
+        # （gui_main 的 ok, message, target, info = install(...)）会抛
+        # 「not enough values to unpack」，把真正的失败原因整个盖掉。
+        return False, why, [], {}
 
     # 重装/升级时沿用已有密钥，避免副机突然连不上
     old_secret = ""
