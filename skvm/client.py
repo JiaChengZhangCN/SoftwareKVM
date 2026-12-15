@@ -49,6 +49,8 @@ class Client:
         self._recent_dv = deque(maxlen=128)
         self.watcher = None
         self.clip = ClipSync(lambda o: bool(self.conn and self.conn.send(o)), log)
+        self._key_n = 0           # 近 5 秒收到的键盘事件（诊断）
+        self._key_bad = 0         # 其中 SendInput 返回 0（被 UIPI 等拒绝）
 
     def _on_msg(self, m: dict):
         t = m.get("t")
@@ -97,8 +99,11 @@ class Client:
                 self.pacer.flush()
             WinInput.wheel(int(m.get("d", 0)), bool(m.get("h")))
         elif t == "key":
-            WinInput.key(int(m.get("vk", 0)), int(m.get("scan", 0)),
-                         bool(m.get("ext")), bool(m.get("up")))
+            n = WinInput.key(int(m.get("vk", 0)), int(m.get("scan", 0)),
+                             bool(m.get("ext")), bool(m.get("up")))
+            self._key_n += 1
+            if not n:
+                self._key_bad += 1
         elif t == "clip":
             self.clip.apply_remote(m.get("text", ""))
         elif t == "ping":
@@ -249,6 +254,17 @@ class Client:
         log(f"[predict] 轨迹预测 {pdesc}；觉得「发飘/过冲」把 motion_predict 设为 false")
         return p
 
+    def _key_stat(self):
+        """每 5 秒报一次键盘到达/注入情况，用来定位「键盘用不了」断在哪。"""
+        while not self.stop.is_set():
+            self.stop.wait(5.0)
+            n, bad = self._key_n, self._key_bad
+            self._key_n = self._key_bad = 0
+            if n:
+                extra = (f"，SendInput 失败 {bad} 次（被拒：前台窗口权限更高/UIPI）"
+                         if bad else "")
+                log(f"[key] 副机收到 {n} 个键盘事件/5s{extra}")
+
     def _pace_stat(self):
         while not self.stop.is_set():
             self.stop.wait(5.0)
@@ -261,6 +277,7 @@ class Client:
     def run(self):
         threading.Thread(target=self.clip.loop, daemon=True, name="clip").start()
         threading.Thread(target=self.rel_stat.loop, daemon=True, name="stat").start()
+        threading.Thread(target=self._key_stat, daemon=True, name="keystat").start()
         self.pacer = self._make_pacer()
         if self.pacer is not None:
             threading.Thread(target=self._pace_stat, daemon=True, name="pacestat").start()

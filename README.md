@@ -85,7 +85,8 @@ python kvm.py selftest                     :: 环境自检
   "match_peer_scale": false, // true=纵轴按副机高度等比缩放；false=横竖都 1:1（更跟手）
   "switch_lock_margin": 48,  // 角落死区像素：出口边上下两端各 48px 内不切屏；0=关
   "switch_lock_corners": "auto", // auto=出口边那侧上下角 / "none" / "top-right,bottom-right"
-  "switch_delay_ms": 0       // 必须在边缘停留多少毫秒才切屏；0=碰边即切
+  "switch_delay_ms": 0,      // 必须在边缘停留多少毫秒才切屏；0=碰边即切
+  "match_system_accel": true // 副屏与主屏同速：复刻 Windows 指针加速（档位+精确度曲线）
 }
 ```
 
@@ -187,6 +188,24 @@ python kvm.py selftest                     :: 环境自检
 - `[pace] … 预测补偿 xx% 的节拍，平均 y.ypx`：预测实际在补多少像素。
   平均值接近 0 说明你没在快速移动（或低于 300px/s 的软门限）；正常范围 1~8px，
   **不会超过 8px**——如果看到明显更大的值，说明跑的是旧版
+
+## 两个屏幕的鼠标速度一致（指针加速复刻）
+
+主机本地光标走的是 Windows 自己的指针弹道：`MouseSensitivity` 档位 + 「提高指针精确度」
+（EPP）的 5 点曲线 —— 每包按 8 边形速度分段取增益、与上一段过渡平均、16 位余数滚存。
+副机是绝对坐标注入，不经过任何系统加速，所以**同一只鼠标在两块屏上速度不一样**
+（快速甩动时副屏明显慢，慢速又对不上主屏的「精细」手感）。
+
+从 2.2.2 起，主机在 `on_raw` 里对每个 Raw Input 包按 `win32kbase.sys` 的弹道算一遍
+（`skvm/accel.py`，16.16 定点；参考 [mfayaadh/winmouse](https://github.com/mfayaadh/winmouse)
+的逆向，该项目已与原生代码逐位对过 60 万包），把「已加速的像素位移」累加进虚拟坐标再发给副机。
+参数从本机注册表读（`HKCU\Control Panel\Mouse` 的档位/开关/两条曲线），读不到用 Windows 默认值；
+启动日志会打 `[accel] Windows 指针加速已复刻：档位 10、EPP 开、DPI 96`。
+
+- 加速**在主机生效**（副机负责按绝对坐标落点），所以两端都要 2.2.2 才拿到完整配套的日志与缓冲修复。
+- 想关掉对齐、让副屏按 raw 1:1 走：`"match_system_accel": false`。
+- 只想微调副屏速度：`sensitivity`（只乘虚拟坐标，不影响主屏手感）。
+- Windows 的曲线按「物理距离一致」设计；副屏的 DPI 缩放（如 150%）在逻辑坐标下自然成立，无需手工换算。
 
 ## 切屏防误触：角落死区与切换延迟
 
@@ -452,6 +471,11 @@ payload\kvm.exe server        :: 主机；控制副机时每 5 秒一行 [link]
 记下 `RTT p95` 与 `抖动`；换有线再走一段，两个数字应该下降一个数量级，
 同时 `副机缓冲` 会自动收薄（因为饥饿率降下来了）。
 
+
+**键盘诊断**：鼠标在副机时每 5 秒会出现 `[key] 主机转发 N 个键盘事件/5s`（主机日志）与
+`[key] 副机收到 N 个键盘事件/5s`（副机日志）。两边对不上或副机多了
+`SendInput 失败 M 次`，就能直接定位键盘断在哪一段（主机钩子 / 网络 / 注入被 UIPI 拒绝）。
+
 ## 安全说明
 
 - **密钥不是默认固定值**：留空即随机生成，避免「所有人共用一个默认密钥」导致同网段任何人可连
@@ -488,6 +512,7 @@ skvm/
   client.py       副机：消息路由、SendInput 注入、空闲隐藏本机指针
   pacer.py        MotionPacer：按主机采样时间插值播放，吸收网络抖动
   predict.py      卡尔曼预测：补偿缓冲滞后，并治理停顿回弹
+  accel.py        PointerAccel：复刻 Windows 指针弹道（档位/EPP 曲线），副屏与主屏同速
   edgegate.py     EdgeGate：角落死区 + 切换延迟，防误切屏（参考 Deskflow）
   autostart.py    登录自启：最高权限计划任务的 XML、开关与状态（安装器/托盘/卸载共用）
   clipboard.py    剪贴板文本同步（回环抑制）

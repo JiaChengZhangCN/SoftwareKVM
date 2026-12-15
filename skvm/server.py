@@ -10,6 +10,7 @@ import time
 
 from collections import deque
 
+from .accel import PointerAccel
 from .buttons import WPARAM_TO_BTN
 from .clipboard import ClipSync
 from .constants import PROTO
@@ -80,6 +81,11 @@ class Server:
             self.side,
         )
         self._gate_told = False   # 每段「被闸门挡住」只报一次日志
+        # 副屏走绝对坐标、不经过系统加速；要跟主屏同速就需要在主机端把 raw 位移
+        # 按 Windows 的指针弹道（EPP 曲线/档位）先过一遍。默认开。
+        self.match_accel = cfg.get("match_system_accel", True) is not False
+        self.accel: PointerAccel | None = None
+        self._key_n = 0           # 近 5 秒转发给副机的键盘事件数（诊断）
 
     # ---------- 网络 ----------
     def _send(self, obj: dict) -> bool:
@@ -209,6 +215,10 @@ class Server:
         """
         while not self.stop.is_set():
             self.stop.wait(5.0)
+            kn = self._key_n
+            if kn:
+                self._key_n = 0
+                log(f"[key] 主机转发 {kn} 个键盘事件/5s（active=peer）")
             c = self.conn
             if not (c and c.alive and self.active == "peer"):
                 continue
@@ -321,8 +331,9 @@ class Server:
         if self.active == "peer":
             c = self.conn
             if c and c.alive:
-                c.send({"t": "key", "vk": vk, "scan": int(info.scanCode),
-                        "ext": ext, "up": up})
+                if c.send({"t": "key", "vk": vk, "scan": int(info.scanCode),
+                           "ext": ext, "up": up}):
+                    self._key_n += 1
             return True
         return False
 
@@ -333,6 +344,10 @@ class Server:
         if not (c and c.alive):
             return
         self.raw_stat.hit()
+        if self.accel is not None:
+            # 每个 Raw Input 包恰好过一次（Windows 的弹道按「包」算，状态里有
+            # 上一段增益与 16 位余数），没切屏时也过，保持与系统同步。
+            dx, dy = self.accel.apply(dx, dy)
         fx = dx * self.sens + self._frac_x
         fy = dy * self.sens + self._frac_y
         dx = int(fx)
@@ -418,6 +433,15 @@ class Server:
         threading.Thread(target=self._heartbeat, daemon=True, name="hb").start()
         threading.Thread(target=self.raw_stat.loop, daemon=True, name="stat").start()
         threading.Thread(target=self._link_stat, daemon=True, name="linkstat").start()
+        if self.match_accel:
+            try:
+                self.accel = PointerAccel.from_system()
+                log(f"[accel] {self.accel.describe()}")
+            except Exception as e:
+                self.accel = None
+                log(f"[accel] 复刻指针加速失败，副屏按 1:1 走: {e}")
+        else:
+            log("[accel] 已关闭指针加速复刻（副屏按 1:1 走，match_system_accel=false）")
         log(f"服务端就绪：本机 {self.w}x{self.h}，对端位于{self.side}侧")
         log(f"[edge] {self.gate.describe()}")
         log("紧急解锁：Ctrl + Alt + Shift + End ；Ctrl+C 退出")

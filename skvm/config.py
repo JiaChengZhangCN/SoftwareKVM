@@ -28,6 +28,9 @@ TEMPLATES = {
         "switch_lock_corners": "auto",
         # 必须在边缘停留多少毫秒才真的切屏；0=碰边即切（退回安全区会立刻撤销）
         "switch_delay_ms": 0,
+        # 副屏与主屏同速：按本机 Windows 指针弹道（鼠标档位 + 提高指针精确度曲线）
+        # 复刻加速后再发给副屏。false = 副屏按 raw 1:1 走（快速甩动时会比主屏慢）
+        "match_system_accel": True,
     },
     "client": {
         "role": "client", "server_ip": "192.168.1.100",

@@ -535,11 +535,13 @@ class WinInput:
         return p.x, p.y
 
     @staticmethod
-    def _send(*inputs: INPUT) -> None:
+    def _send(*inputs: INPUT) -> int:
+        """注入一批事件，返回 SendInput 实际插入的条数（0=被拒，例如 UIPI）。"""
         if not inputs:
-            return
+            return 0
         arr = (INPUT * len(inputs))(*inputs)
-        user32.SendInput(len(arr), ctypes.cast(arr, ctypes.POINTER(INPUT)), ctypes.sizeof(INPUT))
+        return int(user32.SendInput(len(arr), ctypes.cast(arr, ctypes.POINTER(INPUT)),
+                                    ctypes.sizeof(INPUT)))
 
     @staticmethod
     def warp_cursor(x: int, y: int, magic: bool = True) -> None:
@@ -625,7 +627,7 @@ class WinInput:
         flags = (KEYEVENTF_EXTENDEDKEY if extended else 0) | \
                 (KEYEVENTF_KEYUP if up else 0) | (KEYEVENTF_SCANCODE if use_scan else 0)
         inp.ki.dwFlags = flags
-        WinInput._send(inp)
+        return WinInput._send(inp)
 
     @staticmethod
     def key_down(vk: int) -> bool:
@@ -704,6 +706,8 @@ class HookEngine(threading.Thread):
         self._wndproc = WNDPROC(self._wnd_proc)
         self._mouse_proc = HOOKPROC(self._mouse_proc)
         self._key_proc = HOOKPROC(self._key_proc)
+        self._err_n = 0
+        self._err_t = 0.0
 
     def run(self) -> None:
         boost_thread_priority()
@@ -867,14 +871,26 @@ class HookEngine(threading.Thread):
             user32.PostMessageW(self.hwnd, WM_APP_STOP, 0, 0)
 
     # ---------- 回调 ----------
+    def _hook_exc(self, kind: str, e: BaseException) -> None:
+        """钩子回调异常：以前是 except: pass，键盘失灵就再也查不到原因。
+
+        限频：每 5 秒最多记一行，并带累计次数。
+        """
+        self._err_n += 1
+        now = time.perf_counter()
+        if now - self._err_t > 5.0:
+            self.log(f"[hook] {kind} 钩子回调异常（近 5 秒 {self._err_n} 次）: {e!r}")
+            self._err_t = now
+            self._err_n = 0
+
     def _mouse_proc(self, nCode, wParam, lParam):
         if nCode >= HC_ACTION:
             info = ctypes.cast(lParam, ctypes.POINTER(MSLLHOOKSTRUCT)).contents
             try:
                 if self.on_mouse(wParam, info, int(info.dwExtraInfo)):
                     return 1
-            except Exception:
-                pass
+            except Exception as e:
+                self._hook_exc("mouse", e)
         return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
     def _key_proc(self, nCode, wParam, lParam):
@@ -883,8 +899,8 @@ class HookEngine(threading.Thread):
             try:
                 if self.on_key(wParam, info):
                     return 1
-            except Exception:
-                pass
+            except Exception as e:
+                self._hook_exc("key", e)
         return user32.CallNextHookEx(None, nCode, wParam, lParam)
 
     def _wnd_proc(self, hwnd, msg, wParam, lParam):
