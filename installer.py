@@ -33,7 +33,7 @@ from skvm.autostart import (
 
 APP_NAME = "软件KVM"
 APP_ID = "SoftwareKVM"
-VERSION = "2.2.2"
+VERSION = "2.2.3"
 # 不再内置固定默认密钥：公开仓库里的固定密钥等于没有密钥。
 # 留空时安装器随机生成 16 位十六进制密钥，并在安装结果里显示给用户。
 SECRET_DEFAULT = ""
@@ -497,6 +497,7 @@ def install(opts: dict, log=print) -> tuple:
             cfg["sensitivity"] = 1.0
         cfg["peer_width"] = 0
         cfg["peer_height"] = 0
+        cfg["vertical_align"] = str(opts.get("align") or "stretch").strip().lower() or "stretch"
     else:
         cfg["server_ip"] = opts.get("ip", "").strip()
     with open(cfg_path, "w", encoding="utf-8") as f:
@@ -691,6 +692,8 @@ def cli_main(argv: list[str]) -> int:
     ap.add_argument("--ip", default="")
     ap.add_argument("--side", choices=["right", "left"], default="right")
     ap.add_argument("--sens", default="1.0")
+    ap.add_argument("--align", choices=["stretch", "center", "top", "bottom"],
+                    default="stretch", help="屏幕标定（纵向对齐）方式")
     ap.add_argument("--port", type=int, default=9999)
     ap.add_argument("--secret", default=SECRET_DEFAULT, help="留空自动生成随机密钥")
     ap.add_argument("--desktop", dest="desktop", action="store_true", default=True)

@@ -355,6 +355,7 @@ class TrayHost:
             cfg["secret"] = str(res["secret"])
         if role == "server":
             cfg["peer_side"] = res.get("side", "right")
+            cfg["vertical_align"] = str(res.get("align") or cfg.get("vertical_align") or "stretch")
             try:
                 cfg["sensitivity"] = float(res.get("sens") or 1.0)
             except (TypeError, ValueError):

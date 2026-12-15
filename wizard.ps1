@@ -26,6 +26,7 @@ $defaultDir = Join-Path $env:LOCALAPPDATA "SoftwareKVM"
 if ($AutoTest) {
     Save-Result @{
         ok = $true; role = "server"; ip = ""; side = "right"; sens = "1.0"
+        align = "stretch"
         port = "9999"; secret = ""; dir = $defaultDir
         desktop = $true; autostart = $false; firewall = $true; launch = $false
     }
@@ -108,6 +109,26 @@ $cmbSide.Size = New-Object System.Drawing.Size(170, 25)
 [void]$cmbSide.Items.Add("左侧")
 $cmbSide.SelectedIndex = 0
 $panelHost.Controls.Add($cmbSide)
+
+$lblAlign = New-Object System.Windows.Forms.Label
+$lblAlign.Text = "纵向对齐："
+$lblAlign.Location = New-Object System.Drawing.Point(340, 6)
+$lblAlign.Size = New-Object System.Drawing.Size(72, 22)
+$panelHost.Controls.Add($lblAlign)
+
+$cmbAlign = New-Object System.Windows.Forms.ComboBox
+$cmbAlign.DropDownStyle = "DropDownList"
+$cmbAlign.Location = New-Object System.Drawing.Point(414, 3)
+$cmbAlign.Size = New-Object System.Drawing.Size(168, 25)
+[void]$cmbAlign.Items.Add("上下对齐（推荐）")
+[void]$cmbAlign.Items.Add("1:1 居中")
+[void]$cmbAlign.Items.Add("1:1 顶对齐")
+[void]$cmbAlign.Items.Add("1:1 底对齐")
+$cmbAlign.SelectedIndex = 0
+$panelHost.Controls.Add($cmbAlign)
+
+$tipAlign = New-Object System.Windows.Forms.ToolTip
+$tipAlign.SetToolTip($cmbAlign, "切屏时鼠标纵向位置怎么对齐。上下对齐=主屏最上方切到副屏最上方、最下方切到最下方，中间按比例；两块屏高度不同时也不会切不到底。其余三项按 1:1 像素不缩放。")
 
 $lblSens = New-Object System.Windows.Forms.Label
 $lblSens.Text = "鼠标灵敏度："
@@ -280,6 +301,11 @@ if ($Prefill -and (Test-Path -LiteralPath $Prefill)) {
         if (-not [string]::IsNullOrWhiteSpace([string]$c.secret)) { $txtSecret.Text = [string]$c.secret }
         if ([string]$c.peer_side -eq 'left') { $cmbSide.SelectedIndex = 1 } else { $cmbSide.SelectedIndex = 0 }
         if ($null -ne $c.sensitivity) { $txtSens.Text = [string]$c.sensitivity }
+        $va = ([string]$c.vertical_align).Trim().ToLower()
+        if ($va -eq 'center') { $cmbAlign.SelectedIndex = 1 }
+        elseif ($va -eq 'top' -or $va -eq 'false' -or $va -eq '1:1') { $cmbAlign.SelectedIndex = 2 }
+        elseif ($va -eq 'bottom') { $cmbAlign.SelectedIndex = 3 }
+        else { $cmbAlign.SelectedIndex = 0 }
     } catch {
         # 配置读不出来就按默认值显示，不阻断
     }
@@ -334,6 +360,7 @@ $btnInstall.Add_Click({
         role = $role
         ip = $ip
         side = $(if ($cmbSide.SelectedIndex -eq 1) { "left" } else { "right" })
+        align = $(if ($cmbAlign.SelectedIndex -eq 1) { "center" } elseif ($cmbAlign.SelectedIndex -eq 2) { "top" } elseif ($cmbAlign.SelectedIndex -eq 3) { "bottom" } else { "stretch" })
         sens = $sens
         port = $portText
         secret = $secret

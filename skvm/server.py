@@ -12,6 +12,7 @@ from collections import deque
 
 from .accel import PointerAccel
 from .buttons import WPARAM_TO_BTN
+from .calibrate import ScreenAlign, parse_align_mode
 from .clipboard import ClipSync
 from .constants import PROTO
 from .cursor import clear_hidden, mark_hidden
@@ -66,7 +67,11 @@ class Server:
         self._hz_told = False   # 是否已提示过「鼠标轮询率偏低」
         self.peer_hz = None     # 副机最近的注入帧率
         self.peer_buf = None    # 副机当前播放缓冲（毫秒）；0 = 直通
-        self.axis_scale = cfg.get("match_peer_scale", False) is True
+        # 屏幕标定：切屏落点与对端漫游共用同一套纵向映射（默认顶→顶、底→底）。
+        # 副机分辨率在 hello 里才知道，先用占位（同高=恒等）等握手后重建。
+        self.align_mode = parse_align_mode(cfg.get("vertical_align", "stretch"))
+        self.align = ScreenAlign(self.h, self.ph if self.ph > 0 else self.h,
+                                 self.align_mode)
         self.suppress_raw_until = 0.0
         self._frac_x = 0.0
         self._frac_y = 0.0
@@ -102,7 +107,8 @@ class Server:
             pw = int(m.get("w", 0) or 0)
             ph = int(m.get("h", 0) or 0)
             if pw > 0 and ph > 0:
-                self.pw, self.ph = pw, ph
+                self._set_peer_size(pw, ph)
+                log(f"[align] {self.align.describe()}")
             log(f"[net] 客户端接入，屏幕 {self.pw}x{self.ph}，位置={self.side}，"
                 f"协议 v{self.peer_proto}"
                 f"（{'绝对坐标+时间戳' if self.peer_proto >= 2 else '相对位移，建议升级副机'}）")
@@ -248,11 +254,15 @@ class Server:
         if not hidden:
             clear_hidden()
 
-    def _yscale(self) -> float:
-        return max(0.01, (self.ph - 1) / max(1, self.h - 1)) if self.ph else 1.0
+    def _set_peer_size(self, pw: int, ph: int) -> None:
+        """更新副机分辨率并重建纵向标定映射（每块屏幕新高度都要重新算）。"""
+        if pw > 0 and ph > 0:
+            self.pw, self.ph = pw, ph
+            self.align = ScreenAlign(self.h, self.ph, self.align_mode)
 
     def _peer_y(self) -> int:
-        return clamp(int(self.vy * self._yscale()), 0, max(0, self.ph - 1))
+        """主机当前虚拟纵坐标 → 副机纵坐标（与 mov 帧同一个映射）。"""
+        return self.align.to_peer(self.vy)
 
     def switch_to_peer(self):
         if not (self.conn and self.conn.alive):
@@ -402,16 +412,17 @@ class Server:
         # 也不会有逐帧取整的累积误差；时间戳让副机按真实采样节奏播放。
         if self.peer_proto >= 2 and self.pw > 0 and self.ph > 0:
             px = (self.vx - self.w) if self.side == "right" else (self.pw - 1 + self.vx)
-            py = int(round(self.vy * self._yscale())) if self.axis_scale else int(self.vy)
+            # 与切屏瞬间的 abs 用同一个标定映射：顶→顶、底→底、中间等比
+            py = self._peer_y()
             c.send({"t": "mov",
                     "x": clamp(px, 0, self.pw - 1),
                     "y": clamp(py, 0, self.ph - 1),
                     "ts": time.perf_counter()})
             return
-        # 纵向缩放：默认 1:1（和横向一致、跟手且各向同性）；
-        # 需要「整块高度对整块高度」的等比映射时把 match_peer_scale 打开
-        if self.axis_scale:
-            fy = dy * self._yscale() + self._frac_sy
+        # 老副机（协议 v1）只认相对位移：纵向按标定增益缩放，尽量保持同样比例
+        gain = self.align.gain
+        if gain != 1.0:
+            fy = dy * gain + self._frac_sy
             scaled_dy = int(fy)
             self._frac_sy = fy - scaled_dy
         else:
@@ -443,6 +454,8 @@ class Server:
         else:
             log("[accel] 已关闭指针加速复刻（副屏按 1:1 走，match_system_accel=false）")
         log(f"服务端就绪：本机 {self.w}x{self.h}，对端位于{self.side}侧")
+        if self.ph > 0:
+            log(f"[align] {self.align.describe()}")
         log(f"[edge] {self.gate.describe()}")
         log("紧急解锁：Ctrl + Alt + Shift + End ；Ctrl+C 退出")
         try:

@@ -177,7 +177,7 @@ class TestEndToEnd(unittest.TestCase):
             for _ in range(20):
                 srv.on_raw(3, 0)
             self.assertTrue(done.wait(3.0), f"只收到 {len(seen)} 帧")
-            self.assertEqual(moves[-1], (65, 300))    # 起点 5 + 20×3
+            self.assertEqual(moves[-1], (65, srv.align.to_peer(300)))  # 起点 5 + 20×3
         finally:
             conn.close()
             WinInput.move_to = real

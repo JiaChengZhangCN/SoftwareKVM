@@ -20,7 +20,11 @@ TEMPLATES = {
         "role": "server", "port": 9999, "secret": "",
         "peer_side": "right", "sensitivity": 1.0,
         "peer_width": 0, "peer_height": 0,
-        "hide_local_cursor": True, "match_peer_scale": False,
+        "hide_local_cursor": True,
+        # 屏幕标定（纵向对齐）：stretch=顶→顶、底→底按比例对齐（默认，
+        # 两块屏高不同也不会「最下面切不过去/一切过去就跳一截」）；
+        # 也可填 center / top / bottom（1:1，不缩放，分别居中/顶对齐/底对齐）
+        "vertical_align": "stretch",
         # 切屏防误触（参考 Deskflow 的 dead corners / switchDelay）
         # 角落死区：出口边上下两端各 N 像素内不切屏，避免点关闭按钮时跳屏；0=关
         "switch_lock_margin": 48,
